@@ -1,0 +1,14 @@
+2026-11-26 10:00:01 INFO auth-service User login successful
+2026-11-26 10:00:05 ERROR auth-service Database connection failed
+2026-11-26 10:00:08 WARNING payment-service Slow payment response
+2026-11-26 10:00:12 INFO user-service User profile accessed
+2026-11-26 10:00:15 ERROR payment-service Payment processing failed
+2026-11-26 10:00:18 INFO auth-service User logout successful
+2026-11-26 10:00:22 WARNING database-service High database latency
+2026-11-26 10:00:25 ERROR database-service Connection timeout
+2026-11-26 10:01:01 ERROR auth-service Database connection failed
+2026-11-26 10:01:05 ERROR auth-service Database connection timeout
+2026-11-26 10:01:08 ERROR auth-service Database connection refused
+2026-11-26 10:01:12 ERROR payment-service Payment processing failed
+2026-11-26 10:01:15 ERROR payment-service Payment processing timeout
+2026-11-26 10:01:18 ERROR payment-service Payment processing error
