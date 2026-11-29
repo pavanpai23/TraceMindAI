@@ -1,3 +1,30 @@
+
+# Environment variables and secrets
 .env
 .env.*
 !.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Agent local configuration and build files
+agent/config.yaml
+agent/build/
+
+# Log files
+*.log
+
+# Frontend dependencies and builds
+frontend/node_modules/
+frontend/dist/
+
+# Test and tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage

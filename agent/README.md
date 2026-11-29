@@ -62,6 +62,30 @@ endpoint to rotate server credentials, then replace the local token with
 `set-token`. Revoke access with `POST /agents/{agent_id}/revoke`;
 `remove-token` erases only the local copy.
 
+## Analyze collected logs
+
+The agent token can start and inspect analysis for its own agent only. An
+operator can use the configured bootstrap token to manage registered agents.
+The analysis service reads stored batches without changing them and runs the
+same preprocessing, anomaly detection, clustering, root-cause, and
+rule-based explanation pipeline used for manual log analysis.
+
+Start an analysis with `POST /agents/{agent_id}/analyses`. Optional JSON fields
+are `application_id`, `environment`, `received_from`, `received_to`,
+`batch_limit` (1-10, default 5), and `batch_offset` (0-10000, default 0).
+Date filters are UTC-offset timestamps and filter batch receipt time. Each
+request is capped at 2,000 records and 5 MiB of log text; at least three valid
+records are required. The response is `202 Accepted` with a queued analysis
+ID and source batch IDs. The offset in the receipt can be used to select the
+next bounded batch window.
+
+Use `GET /agents/{agent_id}/analyses` for filtered history,
+`GET /agents/{agent_id}/analyses/{analysis_id}/status` to poll processing
+status, and `GET /agents/{agent_id}/analyses/{analysis_id}` to retrieve a
+completed result. The backend persists the queued work and resumes queued or
+expired processing leases after restart. Analysis output is stored separately
+from the original collected batches.
+
 ## Current scope
 
 `run` tails only the explicitly configured files. It starts at the beginning
@@ -77,9 +101,12 @@ and a stable `Idempotency-Key`. Failed or interrupted requests leave the
 identical batch queued for exponential-backoff retries. The backend validates
 the registered agent and strict log format, redacts common secret values,
 stores batches idempotently, and returns a successful duplicate receipt if a
-prior response was lost. A successful local startup is not proof of a backend
-connection; verify heartbeat and last ingestion in the operator-authenticated
-`GET /agents` or `GET /agents/{agent_id}/status` response.
+prior response was lost. The runner also sends an authenticated heartbeat at
+startup and every 30 seconds; failed heartbeat requests retry with exponential
+backoff. A failed heartbeat never counts as success or marks the agent online.
+A successful local startup is not proof of a backend connection; verify
+heartbeat and last ingestion in the operator-authenticated `GET /agents` or
+`GET /agents/{agent_id}/status` response.
 
 Rotation files must remain in the configured log file's directory. If a
 rotated file disappears before the agent can verify it was fully collected,
@@ -93,3 +120,9 @@ and never stores plaintext agent tokens. Batch records and agent metadata are
 stored in the new agent collections; existing analysis and website-monitoring
 collections are not changed. The operator bootstrap secret and API tokens must
 be sent only over HTTPS outside local development.
+
+The React dashboard's Agent Management and Agent Analysis pages require a
+backend operator session. Configure the backend operator username and
+interactive scrypt password hash as documented in the project README. Agent
+registration and token rotation remain a separate bootstrap-bearer workflow:
+the dashboard intentionally does not display one-time agent credentials.

@@ -24,7 +24,8 @@ def detect_anomalies_from_dataframe(logs):
     severity_map = {
         "INFO": 0,
         "WARNING": 1,
-        "ERROR": 2
+        "ERROR": 2,
+        "CRITICAL": 3,
     }
 
     features = pd.DataFrame(index=df.index)
@@ -51,7 +52,7 @@ def detect_anomalies_from_dataframe(logs):
 
     features["service_error_rate"] = (
         df.assign(
-            is_error=(df["severity"] == "ERROR").astype(int)
+            is_error=df["severity"].isin({"ERROR", "CRITICAL"}).astype(int)
         )
         .groupby("service")["is_error"]
         .transform("mean")
@@ -105,7 +106,7 @@ def detect_anomalies_from_dataframe(logs):
     )
 
     critical_error = (
-        (df["severity"] == "ERROR")
+        df["severity"].isin({"ERROR", "CRITICAL"})
         & df["message"].str.contains(
             critical_keywords,
             case=False,
@@ -150,7 +151,7 @@ def detect_anomalies_from_dataframe(logs):
             if word in message
         ]
 
-        if severity == "ERROR" and matched_keywords:
+        if severity in {"ERROR", "CRITICAL"} and matched_keywords:
             return (
                 "Critical error detected: "
                 + ", ".join(matched_keywords)

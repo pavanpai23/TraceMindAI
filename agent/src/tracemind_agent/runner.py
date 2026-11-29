@@ -10,6 +10,7 @@ from .transport import DeliveryError, HttpBatchSender
 logger = logging.getLogger(__name__)
 INITIAL_RETRY_SECONDS = 1
 MAX_RETRY_SECONDS = 60
+HEARTBEAT_INTERVAL_SECONDS = 30
 
 
 def retry_delay(failed_attempts):
@@ -37,6 +38,8 @@ def run_agent(config, sender=None, stop_event=None):
     sender = sender or HttpBatchSender(config)
     failed_attempts = 0
     next_attempt_at = 0.0
+    heartbeat_failed_attempts = 0
+    next_heartbeat_at = 0.0
     try:
         with collector.store.exclusive_lock():
             logger.info(
@@ -49,6 +52,27 @@ def run_agent(config, sender=None, stop_event=None):
                     collector.collect()
                 except CheckpointError as error:
                     logger.error("Collection checkpoint failed: %s", error)
+
+                now = time.monotonic()
+                if now >= next_heartbeat_at:
+                    try:
+                        sender.send_heartbeat()
+                    except DeliveryError as error:
+                        heartbeat_failed_attempts += 1
+                        delay = retry_delay(heartbeat_failed_attempts)
+                        next_heartbeat_at = time.monotonic() + delay
+                        logger.warning(
+                            "Agent heartbeat was not confirmed; "
+                            "retrying in %s second(s) (%s).",
+                            delay,
+                            type(error).__name__,
+                        )
+                    else:
+                        logger.info("Backend confirmed agent heartbeat.")
+                        heartbeat_failed_attempts = 0
+                        next_heartbeat_at = (
+                            time.monotonic() + HEARTBEAT_INTERVAL_SECONDS
+                        )
 
                 batch = collector.oldest_pending_batch()
                 now = time.monotonic()
@@ -75,10 +99,13 @@ def run_agent(config, sender=None, stop_event=None):
                         next_attempt_at = 0.0
 
                 wait_seconds = config.poll_interval_seconds
-                if batch is not None and next_attempt_at > time.monotonic():
+                now = time.monotonic()
+                if batch is not None and next_attempt_at > now:
+                    wait_seconds = min(wait_seconds, max(0.1, next_attempt_at - now))
+                if next_heartbeat_at > now:
                     wait_seconds = min(
                         wait_seconds,
-                        max(0.1, next_attempt_at - time.monotonic()),
+                        max(0.1, next_heartbeat_at - now),
                     )
                 stop_event.wait(wait_seconds)
     finally:

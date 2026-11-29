@@ -16,6 +16,8 @@ import {
   History,
   Trash2,
   Globe,
+  Server,
+  ChartNoAxesCombined,
 } from "lucide-react";
 
 import {
@@ -34,16 +36,22 @@ import {
 
 import "./App.css";
 import WebsiteMonitoring from "./WebsiteMonitoring";
+import AgentDashboard from "./AgentDashboard";
+import { API_BASE_URL } from "./apiConfig";
+import OperatorLogin from "./OperatorLogin";
+import { useOperatorAuth } from "./operatorAuthContext";
 
-const API = "http://127.0.0.1:8000";
+const API = API_BASE_URL;
 
 const CHART_COLORS = {
   INFO: "#42b8ff",
   ERROR: "#ff657a",
+  CRITICAL: "#d93a52",
   WARNING: "#f5b942",
 };
 
 function App() {
+  const operatorAuth = useOperatorAuth();
   const [activeTab, setActiveTab] = useState("Overview");
   const [backendStatus, setBackendStatus] = useState("Checking...");
   const [lastChecked, setLastChecked] = useState(null);
@@ -95,6 +103,8 @@ function App() {
     { name: "Root Cause", icon: BrainCircuit },
     { name: "Analysis History", icon: History },
     { name: "Website Monitoring", icon: Globe },
+    { name: "Agent Management", icon: Server },
+    { name: "Agent Analysis", icon: ChartNoAxesCombined },
     { name: "Settings", icon: Settings },
   ];
 
@@ -414,6 +424,25 @@ function App() {
     );
   }
 
+  if (activeTab === "Agent Management" || activeTab === "Agent Analysis") {
+    if (operatorAuth.status !== "authenticated") {
+      return (
+        <OperatorLogin
+          activeTab={activeTab}
+          onNavigate={navigateToTab}
+        />
+      );
+    }
+    return (
+      <AgentDashboard
+        activeTab={activeTab}
+        onNavigate={navigateToTab}
+        operator={operatorAuth.operator}
+        onLogout={operatorAuth.logout}
+      />
+    );
+  }
+
   if (activeTab === "Analysis History") {
     return (
       <div className="app">
@@ -437,6 +466,8 @@ function App() {
               return (
                 <button
                   key={item.name}
+                  aria-label={item.name}
+                  title={item.name}
                   className={
                     activeTab === item.name ? "nav-item active" : "nav-item"
                   }
@@ -608,6 +639,8 @@ function App() {
               return (
                 <button
                   key={item.name}
+                  aria-label={item.name}
+                  title={item.name}
                   className={
                     activeTab === item.name ? "nav-item active" : "nav-item"
                   }
@@ -712,6 +745,7 @@ function App() {
                 onChange={(e) => setSeverityFilter(e.target.value)}
               >
                 <option value="All">All Severities</option>
+                <option value="CRITICAL">CRITICAL</option>
                 <option value="ERROR">ERROR</option>
                 <option value="WARNING">WARNING</option>
                 <option value="INFO">INFO</option>
@@ -808,6 +842,8 @@ function App() {
               return (
                 <button
                   key={item.name}
+                  aria-label={item.name}
+                  title={item.name}
                   className={
                     activeTab === item.name ? "nav-item active" : "nav-item"
                   }
@@ -1117,6 +1153,8 @@ function App() {
               return (
                 <button
                   key={item.name}
+                  aria-label={item.name}
+                  title={item.name}
                   className={
                     activeTab === item.name ? "nav-item active" : "nav-item"
                   }
@@ -1330,6 +1368,8 @@ function App() {
               return (
                 <button
                   key={item.name}
+                  aria-label={item.name}
+                  title={item.name}
                   className={
                     activeTab === item.name ? "nav-item active" : "nav-item"
                   }
@@ -1530,6 +1570,8 @@ function App() {
             return (
               <button
                 key={item.name}
+                aria-label={item.name}
+                title={item.name}
                 className={
                   activeTab === item.name ? "nav-item active" : "nav-item"
                 }

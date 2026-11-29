@@ -14,7 +14,7 @@ def cluster_errors_from_dataframe(logs):
         return df.copy()
 
     # Step 2: Extract error messages
-    error_mask = df["severity"] == "ERROR"
+    error_mask = df["severity"].isin({"ERROR", "CRITICAL"})
     error_df = df.loc[error_mask].copy()
 
     if len(error_df) < 2:

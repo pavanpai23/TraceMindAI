@@ -8,7 +8,7 @@ import pandas as pd
 LOG_PATTERN = re.compile(
     r"^(?P<timestamp>\d{4}-\d{2}-\d{2} "
     r"\d{2}:\d{2}:\d{2}) "
-    r"(?P<severity>INFO|WARNING|ERROR) "
+    r"(?P<severity>INFO|WARNING|ERROR|CRITICAL) "
     r"(?P<service>[A-Za-z0-9_.-]+) "
     r"(?P<message>.+)$"
 )

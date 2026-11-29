@@ -62,7 +62,7 @@ def analyze_root_cause_from_dataframe(df):
         }
 
     # Step 2: Consider error records only
-    errors = df[df["severity"] == "ERROR"].copy()
+    errors = df[df["severity"].isin({"ERROR", "CRITICAL"})].copy()
 
     if errors.empty:
         return {

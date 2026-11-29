@@ -23,6 +23,10 @@ COLLECTION_NAMES = frozenset(
         "collected_log_batches",
         "ingestion_checkpoints",
         "agent_events",
+        "agent_analyses",
+        "agent_analysis_results",
+        "agent_analysis_records",
+        "operator_sessions",
     }
 )
 

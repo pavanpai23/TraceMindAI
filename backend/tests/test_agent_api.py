@@ -1,7 +1,7 @@
 import copy
 import hashlib
 import unittest
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.agents.routes import rate_limiter
+from app.agents.repository import AGENT_OFFLINE_SECONDS
 
 
 OPERATOR_TOKEN = "operator-token-" + ("x" * 40)
@@ -310,6 +311,14 @@ class AgentApiTests(unittest.TestCase):
             stored["records"][0]["collected_at"].tzinfo,
             timezone.utc,
         )
+        self.assertIsNone(
+            self.database["agent_heartbeats"].documents[0]["last_heartbeat_at"]
+        )
+        status = self.client.get(
+            f"/agents/{agent['agent']['agent_id']}/status",
+            headers=self.operator_headers,
+        )
+        self.assertEqual(status.json()["agent"]["status"], "pending")
 
     def test_reused_batch_id_with_different_content_is_conflict(self):
         agent = self.register_agent()
@@ -360,6 +369,86 @@ class AgentApiTests(unittest.TestCase):
         )
         self.assertEqual(forbidden.status_code, 403)
 
+    def test_critical_severity_is_accepted_and_preserved_for_ingestion(self):
+        agent = self.register_agent()
+        line = "2024-01-02 03:04:05 CRITICAL api Database connection failed"
+        batch = self.batch_payload(agent, line=line)
+        headers = self.agent_headers(agent)
+        headers["Idempotency-Key"] = batch["batch_id"]
+
+        response = self.client.post(
+            "/agents/log-batches",
+            headers=headers,
+            json=batch,
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        stored = self.database["collected_log_batches"].documents[0]
+        self.assertEqual(stored["records"][0]["severity"], "CRITICAL")
+        self.assertEqual(stored["records"][0]["line"], line)
+
+    def test_batch_validation_diagnostics_exclude_tokens_and_log_contents(self):
+        agent = self.register_agent()
+        batch = self.batch_payload(
+            agent,
+            line=(
+                "2024-01-02 03:04:05 ERROR api "
+                "token=private-log-content"
+            ),
+        )
+        batch["records"][0]["collected_at"] = (
+            "private-timestamp-value"
+        )
+        headers = self.agent_headers(agent)
+        headers["Idempotency-Key"] = batch["batch_id"]
+
+        with self.assertLogs("app.main", level="WARNING") as captured:
+            response = self.client.post(
+                "/agents/log-batches",
+                headers=headers,
+                json=batch,
+            )
+
+        self.assertEqual(response.status_code, 422)
+        diagnostic = "\n".join(captured.output)
+        self.assertIn("records.*.collected_at", diagnostic)
+        self.assertIn("Timestamp is not a valid datetime.", diagnostic)
+        self.assertNotIn(agent["api_token"], diagnostic)
+        self.assertNotIn("private-log-content", diagnostic)
+        self.assertNotIn("private-timestamp-value", diagnostic)
+
+    def test_log_format_diagnostics_include_line_numbers_not_log_content(self):
+        agent = self.register_agent()
+        batch = self.batch_payload(
+            agent,
+            line="2024-01-02 03:04:05 FATAL api private-parser-content",
+        )
+        batch["records"].append(
+            {
+                "source_id": "c" * 32,
+                "line": "2024-01-02 03:04:06 INFO api Started",
+                "collected_at": "2024-01-02T03:04:07+00:00",
+            }
+        )
+        headers = self.agent_headers(agent)
+        headers["Idempotency-Key"] = batch["batch_id"]
+
+        with self.assertLogs(
+            "app.agents.routes",
+            level="WARNING",
+        ) as captured:
+            response = self.client.post(
+                "/agents/log-batches",
+                headers=headers,
+                json=batch,
+            )
+
+        self.assertEqual(response.status_code, 422)
+        diagnostic = "\n".join(captured.output)
+        self.assertIn("invalid_line_numbers=1", diagnostic)
+        self.assertNotIn("private-parser-content", diagnostic)
+        self.assertNotIn(agent["api_token"], diagnostic)
+
     def test_batch_record_count_and_encoded_line_limits(self):
         agent = self.register_agent()
         batch = self.batch_payload(agent)
@@ -399,6 +488,14 @@ class AgentApiTests(unittest.TestCase):
         )
         self.assertEqual(heartbeat.status_code, 200, heartbeat.text)
         self.assertEqual(heartbeat.json()["status"], "online")
+        persisted_heartbeat = self.database["agent_heartbeats"].documents[0][
+            "last_heartbeat_at"
+        ]
+        self.assertIsNotNone(persisted_heartbeat)
+        self.assertEqual(
+            self.database["registered_agents"].documents[0]["last_heartbeat_at"],
+            persisted_heartbeat,
+        )
 
         status = self.client.get(
             f"/agents/{agent_id}/status",
@@ -439,6 +536,44 @@ class AgentApiTests(unittest.TestCase):
             headers=self.operator_headers,
         )
         self.assertEqual(status.json()["agent"]["status"], "revoked")
+
+    def test_failed_heartbeat_does_not_change_pending_status(self):
+        agent = self.register_agent()
+        response = self.client.post(
+            f"/agents/{agent['agent']['agent_id']}/heartbeat",
+            headers={"Authorization": "Bearer " + ("z" * 48)},
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertIsNone(
+            self.database["agent_heartbeats"].documents[0]["last_heartbeat_at"]
+        )
+        status = self.client.get(
+            f"/agents/{agent['agent']['agent_id']}/status",
+            headers=self.operator_headers,
+        )
+        self.assertEqual(status.json()["agent"]["status"], "pending")
+
+    def test_status_becomes_offline_after_heartbeat_threshold(self):
+        agent = self.register_agent()
+        stale_heartbeat = datetime.now(timezone.utc) - timedelta(
+            seconds=AGENT_OFFLINE_SECONDS + 1,
+        )
+        self.database["agent_heartbeats"].documents[0][
+            "last_heartbeat_at"
+        ] = stale_heartbeat
+
+        status = self.client.get(
+            f"/agents/{agent['agent']['agent_id']}/status",
+            headers=self.operator_headers,
+        )
+
+        self.assertEqual(status.status_code, 200, status.text)
+        self.assertEqual(status.json()["agent"]["status"], "offline")
+        self.assertEqual(
+            status.json()["agent"]["last_heartbeat_at"],
+            stale_heartbeat.isoformat(),
+        )
 
     def test_batch_request_size_limit(self):
         response = self.client.post(

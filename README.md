@@ -21,8 +21,10 @@ npm install
 npm run dev
 ```
 
-The frontend expects the API at `http://127.0.0.1:8000`; the development UI is
-served at `http://localhost:5173`.
+The frontend expects the API at `http://localhost:8000`; the development UI is
+served at `http://localhost:5173`. The default host is kept consistent so
+development session cookies remain same-site. Set `VITE_API_BASE_URL` when
+using a different backend host.
 
 ## MongoDB Atlas analysis history
 
@@ -68,8 +70,10 @@ non-empty line must use this format:
 YYYY-MM-DD HH:MM:SS LEVEL SERVICE MESSAGE
 ```
 
-Supported levels are `INFO`, `WARNING`, and `ERROR`. Analysis requires at least
-three valid records, and uploaded files or pasted text are limited to 5 MiB.
+Supported levels are `INFO`, `WARNING`, `ERROR`, and `CRITICAL`. `CRITICAL`
+records retain their severity and are included with errors in anomaly,
+clustering, and root-cause analysis. Analysis requires at least three valid
+records, and uploaded files or pasted text are limited to 5 MiB.
 
 The API provides:
 
@@ -130,6 +134,62 @@ The monitoring worker runs in the FastAPI application lifespan, separately
 from request handling. It checks only explicitly registered websites and does
 not collect application logs; the Python log collection agent is not part of
 this phase.
+
+## Operator authentication for agent management
+
+The Agent Management and Agent Analysis dashboard pages use a backend-managed
+operator session. Configure `MONGODB_URI`, `OPERATOR_USERNAME`, and
+`OPERATOR_PASSWORD_HASH` in the private backend `.env`. Generate the password
+hash from the `backend` directory; the password is requested interactively and
+is never passed as a command argument:
+
+```powershell
+python -m app.operator_password
+```
+
+Set the printed scrypt hash as `OPERATOR_PASSWORD_HASH`, choose an operator
+username, and restart FastAPI. The dashboard signs in through `POST
+/operator/login`; the backend stores only a hash of the random session
+credential in the `operator_sessions` collection. The session cookie is
+HttpOnly, host-only, SameSite=Lax, and expires after
+`OPERATOR_SESSION_TTL_SECONDS`. Logout invalidates the stored session.
+Login requires a trusted `Origin`; operator-authenticated state-changing
+management requests additionally require a CSRF token bound to the session.
+The CSRF value is held only in JavaScript memory; neither operator passwords
+nor session or agent tokens are placed in frontend source, Vite variables,
+local storage, or session storage.
+
+For local development, the example configuration permits the two loopback
+Vite origins and uses non-Secure cookies. For deployment, set
+`TRACEMIND_ENVIRONMENT=production`, configure `FRONTEND_ORIGINS` as a
+comma-separated list of exact HTTPS origins, and use HTTPS end-to-end or a
+trusted TLS-terminating reverse proxy. Production configuration rejects HTTP
+origins and non-Secure session cookies, and authenticated operator/agent
+requests require an HTTPS request scheme. When TLS terminates at a proxy,
+configure Uvicorn to trust forwarded scheme headers only from that proxy.
+
+The bootstrap bearer credential (`AGENT_REGISTRATION_TOKEN`) remains a
+separate provisioning credential. Registration and token rotation continue
+to require this bearer workflow because they return an agent token once; those
+responses are deliberately not exposed to the browser. The agent stores that
+token through its interactive `set-token` command in the operating-system
+credential store. Browser management pages can list, inspect, analyze, and
+revoke agents, but do not display or provision one-time tokens.
+
+Operator authentication endpoints:
+
+- `POST /operator/login` — validate configured operator credentials and issue
+  the session cookie.
+- `GET /operator/session` — validate the cookie and return the operator name
+  and a fresh/current CSRF token.
+- `POST /operator/logout` — require CSRF validation and invalidate the session.
+
+Login attempts are rate-limited per process by client address and a
+non-reversible username key. MongoDB applies an expiry index to operator
+sessions, while every session lookup also enforces expiration directly.
+Agent-management and agent-analysis APIs accept the operator session; agent
+tokens remain scoped to their own agent. No existing analysis or monitoring
+records are changed by operator session storage.
 
 ## Tests and checks
 

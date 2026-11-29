@@ -19,9 +19,12 @@ import {
   Settings,
   ShieldCheck,
   Trash2,
+  Server,
+  ChartNoAxesCombined,
 } from "lucide-react";
+import { API_BASE_URL } from "./apiConfig";
 
-const API = "http://127.0.0.1:8000";
+const API = API_BASE_URL;
 const EMPTY_FORM = {
   name: "",
   url: "",
@@ -246,6 +249,8 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
     { name: "Root Cause", icon: BrainCircuit },
     { name: "Analysis History", icon: History },
     { name: "Website Monitoring", icon: Globe },
+    { name: "Agent Management", icon: Server },
+    { name: "Agent Analysis", icon: ChartNoAxesCombined },
     { name: "Settings", icon: Settings },
   ];
 
@@ -268,6 +273,8 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
           {sidebarItems.map(({ name, icon: Icon }) => (
             <button
               key={name}
+              aria-label={name}
+              title={name}
               className={activeTab === name ? "nav-item active" : "nav-item"}
               onClick={() => onNavigate(name)}
             >

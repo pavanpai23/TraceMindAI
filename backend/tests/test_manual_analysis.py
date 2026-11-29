@@ -60,6 +60,43 @@ class ManualAnalysisApiTests(unittest.TestCase):
         self.assertEqual(response.json()["summary"]["total_logs"], 4)
         self.assertIn("anomaly_detection", response.json())
 
+    def test_critical_severity_flows_through_existing_ml_pipeline(self):
+        logs = "\n".join(
+            [
+                "2026-11-26 10:00:01 CRITICAL payment-service Payment request timeout",
+                "2026-11-26 10:00:05 CRITICAL payment-service Payment transaction failed",
+                "2026-11-26 10:00:08 INFO payment-service Payment service started",
+            ]
+        )
+        response = self.client.post(
+            "/analyze-text",
+            content=logs,
+            headers={"content-type": "text/plain"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        critical_anomalies = [
+            item
+            for item in result["anomaly_detection"]
+            if item["severity"] == "CRITICAL"
+        ]
+        critical_clusters = [
+            item
+            for item in result["error_clustering"]
+            if item["severity"] == "CRITICAL"
+        ]
+        self.assertEqual(len(critical_anomalies), 2)
+        self.assertEqual(len(critical_clusters), 2)
+        self.assertEqual(
+            result["root_cause_analysis"]["root_cause"],
+            "Payment Processing",
+        )
+        self.assertEqual(
+            result["root_cause_analysis"]["error_count"],
+            2,
+        )
+
     def test_empty_and_malformed_logs_return_structured_errors(self):
         empty_response = self.client.post(
             "/analyze-text",

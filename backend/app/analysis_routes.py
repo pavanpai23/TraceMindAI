@@ -113,7 +113,8 @@ def validate_analysis_result(result):
             or not _is_valid_record_text(record, "service", 256)
             or not _is_valid_record_text(record, "message", 65536)
             or not _is_valid_record_text(record, "anomaly_reason", 2048)
-            or record.get("severity") not in {"INFO", "WARNING", "ERROR"}
+            or record.get("severity")
+            not in {"INFO", "WARNING", "ERROR", "CRITICAL"}
             or record.get("anomaly_status") not in {"Normal", "Anomaly"}
             or type(record.get("anomaly")) is not int
             or record["anomaly"] not in {-1, 1}
@@ -129,7 +130,8 @@ def validate_analysis_result(result):
             set(record) != CLUSTER_FIELDS
             or not _is_valid_record_text(record, "service", 256)
             or not _is_valid_record_text(record, "message", 65536)
-            or record.get("severity") not in {"INFO", "WARNING", "ERROR"}
+            or record.get("severity")
+            not in {"INFO", "WARNING", "ERROR", "CRITICAL"}
             or type(record.get("cluster")) is not int
             or record["cluster"] < -1
             or not _is_valid_timestamp(record.get("timestamp"))

@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from app.analysis_routes import validate_analysis_result
 from app.database import DatabaseNotConfiguredError
 from app.main import app
 from app.repositories.analysis_repository import (
@@ -218,6 +219,13 @@ class AnalysisRepositoryTests(unittest.TestCase):
                 self.database[collection_name].documents,
                 [],
             )
+
+    def test_analysis_history_validation_accepts_critical_severity(self):
+        result = copy.deepcopy(ANALYSIS_RESULT)
+        result["anomaly_detection"][0]["severity"] = "CRITICAL"
+        result["error_clustering"][0]["severity"] = "CRITICAL"
+
+        self.assertIsNone(validate_analysis_result(result))
 
 
 class AnalysisHistoryApiTests(unittest.TestCase):

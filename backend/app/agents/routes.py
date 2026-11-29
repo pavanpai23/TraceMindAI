@@ -9,6 +9,10 @@ from pymongo.errors import PyMongoError
 
 from ..config import get_settings
 from ..database import DatabaseNotConfiguredError
+from ..operator_auth import (
+    authenticate_operator_session,
+    require_secure_transport,
+)
 from .redaction import redact_log_line
 from .repository import (
     AgentInactiveError,
@@ -69,12 +73,20 @@ def _require_operator(request, registration=False):
         else OPERATOR_REQUESTS_PER_MINUTE,
     )
     try:
-        expected = get_settings().agent_registration_token
+        settings = get_settings()
     except ValueError as error:
         raise HTTPException(
             status_code=503,
             detail="Agent management is unavailable due to invalid configuration.",
         ) from error
+    require_secure_transport(request, settings)
+    operator_session = authenticate_operator_session(
+        request,
+        csrf_required=request.method not in {"GET", "HEAD", "OPTIONS"},
+    )
+    if operator_session is not None:
+        return "session"
+    expected = settings.agent_registration_token
     if not expected:
         raise HTTPException(
             status_code=503,
@@ -88,6 +100,36 @@ def _require_operator(request, registration=False):
             detail="A valid operator bearer token is required.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    return "bootstrap"
+
+
+def authorize_agent_or_operator(request, agent_id):
+    authorization = request.headers.get("authorization", "")
+    match = BEARER_PATTERN.fullmatch(authorization)
+    if match:
+        try:
+            expected = get_settings().agent_registration_token
+        except ValueError:
+            expected = ""
+        if verify_operator_token(match.group(1), expected):
+            _require_operator(request)
+            return None
+
+    operator_session = authenticate_operator_session(
+        request,
+        csrf_required=request.method not in {"GET", "HEAD", "OPTIONS"},
+    )
+    if operator_session is not None:
+        _check_rate_limit(request, "operator", OPERATOR_REQUESTS_PER_MINUTE)
+        return None
+
+    agent = _authenticate_agent(request)
+    if agent["agent_id"] != agent_id:
+        raise HTTPException(
+            status_code=403,
+            detail="The token is not authorized for this agent's data.",
+        )
+    return agent
 
 
 def _authenticate_agent(request):
@@ -97,6 +139,14 @@ def _authenticate_agent(request):
         AGENT_REQUESTS_PER_MINUTE,
     )
     authorization = request.headers.get("authorization", "")
+    try:
+        settings = get_settings()
+    except ValueError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Agent services are unavailable due to invalid configuration.",
+        ) from error
+    require_secure_transport(request, settings)
     match = BEARER_PATTERN.fullmatch(authorization)
     if not match:
         raise HTTPException(
@@ -161,7 +211,15 @@ def _canonical_batch(batch, sanitized_lines):
 
 @router.post("/agents/register", status_code=201)
 def register_agent(request: Request, registration: AgentRegistration):
-    _require_operator(request, registration=True)
+    operator_auth = _require_operator(request, registration=True)
+    if operator_auth == "session":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Agent registration must use the secure provisioning workflow; "
+                "this endpoint returns a one-time agent token."
+            ),
+        )
     if not registration.authorized:
         raise HTTPException(
             status_code=403,
@@ -207,11 +265,30 @@ def submit_log_batch(
     try:
         parsed_logs = parse_log_text("\n".join(sanitized_lines))
     except LogFormatError as error:
+        line_numbers = re.search(
+            r"line\(s\): ([0-9, ]+)",
+            str(error),
+        )
+        reason = (
+            "no_valid_log_entries"
+            if str(error).startswith("No valid application log entries found.")
+            else "invalid_log_format"
+        )
+        logger.warning(
+            "Agent batch log format validation failed: "
+            "reason=%s invalid_line_numbers=%s",
+            reason,
+            line_numbers.group(1) if line_numbers else "not_available",
+        )
         raise HTTPException(
             status_code=422,
             detail="Every log record must match the supported application log format.",
         ) from error
     if len(parsed_logs) != len(batch.records):
+        logger.warning(
+            "Agent batch log format validation failed: "
+            "reason=record_count_mismatch"
+        )
         raise HTTPException(
             status_code=422,
             detail="Every log record must be a non-empty supported application log line.",
@@ -310,7 +387,15 @@ def rotate_registered_agent_token(
     request: Request,
     agent_id: str = Path(pattern=AGENT_ID_PATTERN.pattern),
 ):
-    _require_operator(request)
+    operator_auth = _require_operator(request)
+    if operator_auth == "session":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Token rotation must use the secure provisioning workflow; "
+                "this endpoint returns a one-time agent token."
+            ),
+        )
     try:
         token = _database_call(rotate_agent_token, agent_id)
     except AgentNotFoundError as error:

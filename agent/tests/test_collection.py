@@ -293,11 +293,15 @@ class AgentCollectionTests(unittest.TestCase):
         class InterruptOnce:
             def __init__(self):
                 self.batch_ids = []
+                self.heartbeat_calls = 0
 
             def send(self, batch):
                 self.batch_ids.append(batch["batch_id"])
                 if len(self.batch_ids) == 1:
                     raise DeliveryError("connection interrupted")
+
+            def send_heartbeat(self):
+                self.heartbeat_calls += 1
 
         sender = InterruptOnce()
         with patch(
@@ -307,8 +311,89 @@ class AgentCollectionTests(unittest.TestCase):
             run_agent(self.config, sender=sender, stop_event=StopAfterWaits())
 
         self.assertEqual(sender.batch_ids, [sender.batch_ids[0]] * 2)
+        self.assertEqual(sender.heartbeat_calls, 1)
         self.assertEqual(waits[0], 1)
         self.assertIsNone(LogCollector(self.config).oldest_pending_batch())
+
+    def test_agent_loop_retries_failed_heartbeat_independently(self):
+        clock = [0.0]
+        waits = []
+
+        class StopAfterWaits:
+            def __init__(self):
+                self.wait_count = 0
+
+            def is_set(self):
+                return self.wait_count >= 2
+
+            def wait(self, timeout):
+                waits.append(timeout)
+                clock[0] += timeout
+                self.wait_count += 1
+
+        class FlakyHeartbeat:
+            def __init__(self):
+                self.heartbeat_calls = 0
+
+            def send(self, _batch):
+                return None
+
+            def send_heartbeat(self):
+                self.heartbeat_calls += 1
+                if self.heartbeat_calls == 1:
+                    raise DeliveryError("heartbeat interrupted")
+
+        sender = FlakyHeartbeat()
+        with patch(
+            "tracemind_agent.runner.HEARTBEAT_INTERVAL_SECONDS",
+            30,
+        ), patch(
+            "tracemind_agent.runner.time.monotonic",
+            side_effect=lambda: clock[0],
+        ):
+            run_agent(
+                self.config,
+                sender=sender,
+                stop_event=StopAfterWaits(),
+            )
+
+        self.assertEqual(sender.heartbeat_calls, 2)
+        self.assertEqual(waits, [1, 1])
+
+    def test_heartbeat_schedule_is_independent_of_log_poll_interval(self):
+        config = make_config(self.directory, poll_interval_seconds=3600)
+        clock = [0.0]
+        waits = []
+
+        class StopAfterWait:
+            def is_set(self):
+                return bool(waits)
+
+            def wait(self, timeout):
+                waits.append(timeout)
+                clock[0] += timeout
+
+        class SuccessfulSender:
+            def send(self, _batch):
+                return None
+
+            def send_heartbeat(self):
+                return None
+
+        with patch(
+            "tracemind_agent.runner.HEARTBEAT_INTERVAL_SECONDS",
+            30,
+        ), patch(
+            "tracemind_agent.runner.time.monotonic",
+            side_effect=lambda: clock[0],
+        ):
+            run_agent(
+                config,
+                sender=SuccessfulSender(),
+                stop_event=StopAfterWait(),
+            )
+
+        self.assertEqual(waits, [30])
 
     def test_checkpoint_round_trip_and_spool_limit_preserve_offsets(self):
         store = CheckpointStore(self.directory / "limited-state", AGENT_ID, 1024)

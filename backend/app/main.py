@@ -12,10 +12,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 
 from .analysis_routes import router as analysis_history_router
+from .config import get_frontend_origins
 from .database import close_database
 from .monitoring.routes import router as monitoring_router
 from .monitoring.worker import monitoring_worker
-
+from .operator_auth import router as operator_auth_router
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 ML_DIR = BACKEND_DIR / "ml"
@@ -27,6 +28,8 @@ from error_clustering import cluster_errors_from_dataframe
 from root_cause import analyze_root_cause_from_dataframe
 from explanation_engine import generate_explanation
 from .agents.routes import router as agents_router
+from .agents.analysis_routes import router as agent_analysis_router
+from .agents.analysis_worker import agent_analysis_worker
 
 
 MAX_LOG_BYTES = 5 * 1024 * 1024
@@ -36,18 +39,80 @@ MAX_MONITORING_REQUEST_BYTES = 16 * 1024
 MAX_AGENT_BATCH_REQUEST_BYTES = 5 * 1024 * 1024
 MAX_AGENT_CONTROL_REQUEST_BYTES = 16 * 1024
 logger = logging.getLogger(__name__)
+AGENT_BATCH_VALIDATION_FIELDS = {
+    "batch_id",
+    "agent_id",
+    "application_id",
+    "service_name",
+    "environment",
+    "records",
+    "source_id",
+    "line",
+    "collected_at",
+    "Idempotency-Key",
+}
+AGENT_BATCH_VALIDATION_MESSAGES = {
+    "missing": "Field is required.",
+    "extra_forbidden": "Unexpected field.",
+    "string_pattern_mismatch": "Value does not match the required format.",
+    "string_too_short": "Value is shorter than the minimum length.",
+    "string_too_long": "Value exceeds the maximum length.",
+    "bytes_too_long": "Value exceeds the maximum encoded size.",
+    "list_too_short": "Record list is shorter than the minimum length.",
+    "list_too_long": "Record list exceeds the maximum length.",
+    "too_short": "Value is shorter than the minimum allowed length.",
+    "too_long": "Value exceeds the maximum allowed size.",
+    "datetime_parsing": "Timestamp is not a valid datetime.",
+    "datetime_from_date_parsing": "Timestamp is not a valid datetime.",
+    "value_error": "Value failed validation.",
+    "string_type": "Value must be a string.",
+    "json_invalid": "Request JSON is invalid.",
+}
+
+
+def _safe_agent_batch_validation_diagnostics(errors):
+    diagnostics = []
+    for item in errors:
+        path = []
+        for part in item.get("loc", ()):
+            if part in {"body", "header"}:
+                continue
+            if isinstance(part, int):
+                path.append("*")
+            elif part in AGENT_BATCH_VALIDATION_FIELDS:
+                path.append(part)
+            else:
+                path.append("<unknown>")
+        error_type = item.get("type", "validation_error")
+        if not isinstance(error_type, str) or not re.fullmatch(
+            r"[A-Za-z0-9_]{1,64}",
+            error_type,
+        ):
+            error_type = "validation_error"
+        diagnostics.append(
+            {
+                "field": ".".join(path) or "<request>",
+                "type": error_type,
+                "message": AGENT_BATCH_VALIDATION_MESSAGES.get(
+                    error_type,
+                    "Value failed validation.",
+                ),
+            }
+        )
+    return diagnostics
 
 
 @asynccontextmanager
 async def lifespan(_app):
     stop_event = asyncio.Event()
     worker_task = asyncio.create_task(monitoring_worker(stop_event))
+    analysis_task = asyncio.create_task(agent_analysis_worker(stop_event))
     try:
         yield
     finally:
         stop_event.set()
         try:
-            await worker_task
+            await asyncio.gather(worker_task, analysis_task)
         finally:
             close_database()
 
@@ -68,10 +133,11 @@ class RequestSizeLimitMiddleware:
         path = scope.get("path")
         is_agent_control = (
             path == "/agents/register"
+            or path in {"/operator/login", "/operator/logout"}
             or bool(
                 path
                 and re.fullmatch(
-                    r"/agents/[a-f0-9]{32}/(?:heartbeat|revoke|rotate-token)",
+                    r"/agents/[a-f0-9]{32}/(?:heartbeat|revoke|rotate-token|analyses)",
                     path,
                 )
             )
@@ -100,7 +166,11 @@ class RequestSizeLimitMiddleware:
         elif scope.get("path") == "/agents/log-batches":
             max_body_size = MAX_AGENT_BATCH_REQUEST_BYTES
         elif is_agent_control:
-            max_body_size = MAX_AGENT_CONTROL_REQUEST_BYTES
+            max_body_size = (
+                4 * 1024
+                if path == "/operator/login"
+                else MAX_AGENT_CONTROL_REQUEST_BYTES
+            )
         body = bytearray()
         while True:
             message = await receive()
@@ -154,6 +224,8 @@ app = FastAPI(
 app.include_router(analysis_history_router)
 app.include_router(monitoring_router)
 app.include_router(agents_router)
+app.include_router(agent_analysis_router)
+app.include_router(operator_auth_router)
 
 # Register the size guard first so CORS wraps its error responses.
 app.add_middleware(
@@ -162,14 +234,19 @@ app.add_middleware(
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=list(get_frontend_origins()),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def prevent_sensitive_response_caching(request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith(("/agents", "/operator")):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.exception_handler(APIError)
@@ -186,7 +263,12 @@ async def api_error_handler(_request, error):
 
 
 @app.exception_handler(RequestValidationError)
-async def request_validation_error_handler(_request, error):
+async def request_validation_error_handler(request, error):
+    if request.url.path == "/agents/log-batches":
+        logger.warning(
+            "Agent log batch request validation failed: %s",
+            _safe_agent_batch_validation_diagnostics(error.errors()),
+        )
     details = []
     for item in error.errors():
         location = item.get("loc", ())

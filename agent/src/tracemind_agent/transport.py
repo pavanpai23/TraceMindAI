@@ -4,6 +4,7 @@ from .credentials import CredentialError, authorization_headers
 
 
 INGEST_PATH = "/agents/log-batches"
+HEARTBEAT_PATH = "/agents/{agent_id}/heartbeat"
 REQUEST_TIMEOUT_SECONDS = 10
 
 
@@ -21,13 +22,16 @@ class HttpBatchSender:
         )
         self._owns_client = client is None
 
-    def send(self, batch):
+    def _authorization_headers(self):
         try:
-            headers = authorization_headers(self.config.agent_id)
+            return authorization_headers(self.config.agent_id)
         except CredentialError as error:
             raise DeliveryError(
                 "The agent API token is unavailable from the secure credential store."
             ) from error
+
+    def send(self, batch):
+        headers = self._authorization_headers()
         headers["Idempotency-Key"] = batch["batch_id"]
         try:
             response = self.client.post(
@@ -42,6 +46,23 @@ class HttpBatchSender:
         if not 200 <= response.status_code < 300:
             raise DeliveryError(
                 f"Backend did not accept the batch (HTTP {response.status_code})."
+            )
+
+    def send_heartbeat(self):
+        path = HEARTBEAT_PATH.format(agent_id=self.config.agent_id)
+        try:
+            response = self.client.post(
+                path,
+                headers=self._authorization_headers(),
+            )
+        except httpx.HTTPError as error:
+            raise DeliveryError(
+                f"Heartbeat delivery was interrupted ({type(error).__name__})."
+            ) from error
+        if not 200 <= response.status_code < 300:
+            raise DeliveryError(
+                "Backend did not accept the heartbeat "
+                f"(HTTP {response.status_code})."
             )
 
     def close(self):
