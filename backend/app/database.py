@@ -16,6 +16,13 @@ COLLECTION_NAMES = frozenset(
         "websites",
         "monitoring_history",
         "monitoring_alerts",
+        "registered_agents",
+        "agent_credentials",
+        "agent_heartbeats",
+        "agent_configurations",
+        "collected_log_batches",
+        "ingestion_checkpoints",
+        "agent_events",
     }
 )
 

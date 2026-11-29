@@ -1,0 +1,18 @@
+# Copy this file to config.yaml and replace the example values.
+backend_url: "https://api.example.com"
+agent_id: "0123456789abcdef0123456789abcdef"
+application_id: "abcdef0123456789abcdef0123456789"
+service_name: "checkout-api"
+environment: "production"
+
+# List only log files that this agent is authorized to read.
+# Paths must be absolute. Never put credentials or tokens in this file.
+log_files:
+  - "C:\\var\\log\\checkout\\application.log"
+  # Linux example: "/var/log/checkout/application.log"
+
+poll_interval_seconds: 5
+batch_size: 100
+max_batch_bytes: 1048576
+max_spool_bytes: 67108864
+state_directory: "C:\\Users\\USERNAME\\AppData\\Local\\TraceMind\\agent"

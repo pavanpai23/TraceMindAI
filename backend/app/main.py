@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,12 +26,15 @@ from anomaly_detection import detect_anomalies_from_dataframe
 from error_clustering import cluster_errors_from_dataframe
 from root_cause import analyze_root_cause_from_dataframe
 from explanation_engine import generate_explanation
+from .agents.routes import router as agents_router
 
 
 MAX_LOG_BYTES = 5 * 1024 * 1024
 MAX_REQUEST_BODY_BYTES = MAX_LOG_BYTES + 64 * 1024
 MAX_ANALYSIS_REQUEST_BYTES = 32 * 1024 * 1024 + 64 * 1024
 MAX_MONITORING_REQUEST_BYTES = 16 * 1024
+MAX_AGENT_BATCH_REQUEST_BYTES = 5 * 1024 * 1024
+MAX_AGENT_CONTROL_REQUEST_BYTES = 16 * 1024
 logger = logging.getLogger(__name__)
 
 
@@ -61,16 +65,29 @@ class RequestSizeLimitMiddleware:
         self.max_body_size = max_body_size
 
     async def __call__(self, scope, receive, send):
+        path = scope.get("path")
+        is_agent_control = (
+            path == "/agents/register"
+            or bool(
+                path
+                and re.fullmatch(
+                    r"/agents/[a-f0-9]{32}/(?:heartbeat|revoke|rotate-token)",
+                    path,
+                )
+            )
+        )
         if (
             scope["type"] != "http"
             or scope.get("method") != "POST"
-            or scope.get("path")
+            or path
             not in {
                 "/analyze",
                 "/analyze-text",
                 "/analyses",
                 "/websites",
+                "/agents/log-batches",
             }
+            and not is_agent_control
         ):
             await self.app(scope, receive, send)
             return
@@ -80,6 +97,10 @@ class RequestSizeLimitMiddleware:
             max_body_size = MAX_ANALYSIS_REQUEST_BYTES
         elif scope.get("path") == "/websites":
             max_body_size = MAX_MONITORING_REQUEST_BYTES
+        elif scope.get("path") == "/agents/log-batches":
+            max_body_size = MAX_AGENT_BATCH_REQUEST_BYTES
+        elif is_agent_control:
+            max_body_size = MAX_AGENT_CONTROL_REQUEST_BYTES
         body = bytearray()
         while True:
             message = await receive()
@@ -132,6 +153,7 @@ app = FastAPI(
 )
 app.include_router(analysis_history_router)
 app.include_router(monitoring_router)
+app.include_router(agents_router)
 
 # Register the size guard first so CORS wraps its error responses.
 app.add_middleware(

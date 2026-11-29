@@ -15,6 +15,7 @@ class Settings:
     mongodb_uri: str
     mongodb_database: str
     mongodb_server_selection_timeout_ms: int
+    agent_registration_token: str
 
 
 def get_settings():
@@ -42,8 +43,18 @@ def get_settings():
             "MONGODB_SERVER_SELECTION_TIMEOUT_MS must be between 100 and 60000."
         )
 
+    registration_token = os.getenv("AGENT_REGISTRATION_TOKEN", "")
+    if registration_token and not re.fullmatch(
+        r"[\x21-\x7e]{32,4096}",
+        registration_token,
+    ):
+        raise ValueError(
+            "AGENT_REGISTRATION_TOKEN must contain 32-4096 printable ASCII characters."
+        )
+
     return Settings(
         mongodb_uri=mongodb_uri,
         mongodb_database=database_name,
         mongodb_server_selection_timeout_ms=timeout_ms,
+        agent_registration_token=registration_token,
     )
