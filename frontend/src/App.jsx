@@ -415,19 +415,22 @@ function App() {
     .size;
   const historyIsLoading = historyLoading || !historyLoaded;
 
-  if (activeTab === "Website Monitoring") {
-    return (
-      <WebsiteMonitoring
-        activeTab={activeTab}
-        onNavigate={navigateToTab}
-      />
-    );
-  }
-
-  if (activeTab === "Agent Management" || activeTab === "Agent Analysis") {
+  if (
+    activeTab === "Website Monitoring" ||
+    activeTab === "Agent Management" ||
+    activeTab === "Agent Analysis"
+  ) {
     if (operatorAuth.status !== "authenticated") {
       return (
         <OperatorLogin
+          activeTab={activeTab}
+          onNavigate={navigateToTab}
+        />
+      );
+    }
+    if (activeTab === "Website Monitoring") {
+      return (
+        <WebsiteMonitoring
           activeTab={activeTab}
           onNavigate={navigateToTab}
         />

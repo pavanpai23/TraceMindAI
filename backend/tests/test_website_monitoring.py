@@ -30,6 +30,7 @@ from app.monitoring.url_safety import (
     parse_website_url,
     resolve_public_addresses,
 )
+from app.operator_auth import hash_operator_password, login_rate_limiter
 
 
 class FakeCursor:
@@ -111,11 +112,20 @@ class FakeCollection:
             {"deleted_count": before - len(self.documents)},
         )()
 
+    def delete_one(self, query, **_kwargs):
+        for index, document in enumerate(self.documents):
+            if self._matches(document, query):
+                del self.documents[index]
+                return type("DeleteResult", (), {"deleted_count": 1})()
+        return type("DeleteResult", (), {"deleted_count": 0})()
+
     @staticmethod
     def _matches(document, query):
         for key, value in query.items():
-            if isinstance(value, dict) and "$lte" in value:
-                if document.get(key) > value["$lte"]:
+            if isinstance(value, dict):
+                if "$lte" in value and document.get(key) > value["$lte"]:
+                    return False
+                if "$gt" in value and document.get(key) <= value["$gt"]:
                     return False
             elif document.get(key) != value:
                 return False
@@ -504,15 +514,70 @@ class MonitoringRepositoryTests(unittest.TestCase):
 
 
 class WebsiteMonitoringApiTests(unittest.TestCase):
+    OPERATOR_USERNAME = "website.monitor"
+    OPERATOR_PASSWORD = "test-only-password-for-website-monitoring"
+    ORIGIN = "http://localhost:5173"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.operator_password_hash = hash_operator_password(
+            cls.OPERATOR_PASSWORD
+        )
+
     def setUp(self):
         self.client = TestClient(app)
         self.database = FakeDatabase()
+        self.settings = SimpleNamespace(
+            operator_username=self.OPERATOR_USERNAME,
+            operator_password_hash=self.operator_password_hash,
+            operator_session_ttl_seconds=3600,
+            operator_session_cookie_secure=False,
+            tracemind_environment="development",
+            frontend_origins=(self.ORIGIN,),
+            trusted_origins=(self.ORIGIN,),
+        )
         self.database_patch = patch(
             "app.monitoring.repository.get_database",
             return_value=self.database,
         )
         self.database_patch.start()
         self.addCleanup(self.database_patch.stop)
+        self.operator_database_patch = patch(
+            "app.operator_repository.get_database",
+            return_value=self.database,
+        )
+        self.operator_database_patch.start()
+        self.addCleanup(self.operator_database_patch.stop)
+        self.operator_settings_patch = patch(
+            "app.operator_auth.get_settings",
+            return_value=self.settings,
+        )
+        self.operator_settings_patch.start()
+        self.addCleanup(self.operator_settings_patch.stop)
+        self.monitoring_settings_patch = patch(
+            "app.monitoring.routes.get_settings",
+            return_value=self.settings,
+        )
+        self.monitoring_settings_patch.start()
+        self.addCleanup(self.monitoring_settings_patch.stop)
+        login_rate_limiter.reset()
+        self.addCleanup(login_rate_limiter.reset)
+
+    def sign_in(self):
+        return self.client.post(
+            "/operator/login",
+            headers={"Origin": self.ORIGIN},
+            json={
+                "username": self.OPERATOR_USERNAME,
+                "password": self.OPERATOR_PASSWORD,
+            },
+        )
+
+    def operator_headers(self, csrf_token=None):
+        headers = {"Origin": self.ORIGIN}
+        if csrf_token:
+            headers["X-CSRF-Token"] = csrf_token
+        return headers
 
     def test_local_frontend_origins_can_call_the_api(self):
         for origin in ("http://localhost:5173", "http://127.0.0.1:5173"):
@@ -528,18 +593,20 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
                 )
 
     def test_registered_site_stays_pending_until_a_real_check_is_recorded(self):
+        login = self.sign_in()
+        self.assertEqual(login.status_code, 200, login.text)
         with patch(
             "app.monitoring.url_safety.dns.resolver.Resolver",
             return_value=FakeDnsResolver(["8.8.8.8"]),
         ):
             response = self.client.post(
                 "/websites",
+                headers=self.operator_headers(login.json()["csrf_token"]),
                 json={
                     "name": "Authorized staging site",
                     "url": "https://health.example.org/",
                     "environment": "staging",
                     "interval_seconds": 300,
-                    "authorized": True,
                 },
             )
 
@@ -563,26 +630,126 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
         self.assertEqual(alerts.status_code, 200)
         self.assertEqual(alerts.json()["alerts"], [])
 
-    def test_registration_requires_explicit_authorization_and_public_target(self):
-        unauthorized = self.client.post(
+    def test_unauthenticated_monitoring_routes_are_rejected(self):
+        website_id = "a" * 32
+        responses = [
+            self.client.post(
+                "/websites",
+                json={
+                    "name": "Unauthenticated site",
+                    "url": "https://health.example.org/",
+                    "environment": "production",
+                    "authorized": True,
+                },
+            ),
+            self.client.get("/websites"),
+            self.client.get("/monitoring/alerts"),
+            self.client.get(f"/websites/{website_id}"),
+            self.client.get(f"/websites/{website_id}/history"),
+            self.client.delete(f"/websites/{website_id}"),
+        ]
+        self.assertEqual([response.status_code for response in responses], [401] * 6)
+        self.assertEqual(self.database["websites"].documents, [])
+
+    def test_csrf_is_required_for_authenticated_monitoring_mutations(self):
+        login = self.sign_in()
+        self.assertEqual(login.status_code, 200, login.text)
+        headers = self.operator_headers()
+
+        rejected_registration = self.client.post(
             "/websites",
+            headers=headers,
             json={
-                "name": "My site",
-                "url": "https://example.com/",
+                "name": "No CSRF",
+                "url": "https://health.example.org/",
                 "environment": "production",
-                "authorized": False,
             },
         )
+        self.assertEqual(rejected_registration.status_code, 403)
+
+        with patch(
+            "app.monitoring.url_safety.dns.resolver.Resolver",
+            return_value=FakeDnsResolver(["8.8.8.8"]),
+        ):
+            registered = self.client.post(
+                "/websites",
+                headers=self.operator_headers(login.json()["csrf_token"]),
+                json={
+                    "name": "CSRF protected",
+                    "url": "https://health.example.org/",
+                    "environment": "production",
+                },
+            )
+        self.assertEqual(registered.status_code, 201, registered.text)
+        website_id = registered.json()["website"]["website_id"]
+
+        rejected_delete = self.client.delete(
+            f"/websites/{website_id}",
+            headers=headers,
+        )
+        self.assertEqual(rejected_delete.status_code, 403)
+        self.assertIsNotNone(self.database["websites"].find_one(
+            {"website_id": website_id}
+        ))
+
+    def test_authenticated_user_can_register_read_history_and_delete(self):
+        login = self.sign_in()
+        self.assertEqual(login.status_code, 200, login.text)
+        headers = self.operator_headers(login.json()["csrf_token"])
+
+        with patch(
+            "app.monitoring.url_safety.dns.resolver.Resolver",
+            return_value=FakeDnsResolver(["8.8.8.8"]),
+        ):
+            registered = self.client.post(
+                "/websites",
+                headers=headers,
+                json={
+                    "name": "Authenticated site",
+                    "url": "https://health.example.org/",
+                    "environment": "production",
+                    "interval_seconds": 300,
+                },
+            )
+        self.assertEqual(registered.status_code, 201, registered.text)
+        website_id = registered.json()["website"]["website_id"]
+
+        overview = self.client.get("/websites")
+        alerts = self.client.get("/monitoring/alerts")
+        details = self.client.get(f"/websites/{website_id}")
+        self.assertEqual(overview.status_code, 200, overview.text)
+        self.assertEqual(alerts.status_code, 200, alerts.text)
+        self.assertEqual(details.status_code, 200, details.text)
+
+        record_check(
+            website_id,
+            WebsiteCheckResult(True, 200, 8.0, None),
+        )
+        history = self.client.get(f"/websites/{website_id}/history")
+        self.assertEqual(history.status_code, 200, history.text)
+        self.assertEqual(len(history.json()["history"]), 1)
+
+        deleted = self.client.delete(
+            f"/websites/{website_id}",
+            headers=headers,
+        )
+        self.assertEqual(deleted.status_code, 204)
+        missing = self.client.get(f"/websites/{website_id}")
+        self.assertEqual(missing.status_code, 404)
+
+    def test_registration_still_rejects_private_targets_after_authentication(self):
+        login = self.sign_in()
+        self.assertEqual(login.status_code, 200, login.text)
+        headers = self.operator_headers(login.json()["csrf_token"])
         private_target = self.client.post(
             "/websites",
+            headers=headers,
             json={
                 "name": "Local service",
                 "url": "http://127.0.0.1/",
                 "environment": "development",
-                "authorized": True,
             },
         )
-        self.assertEqual(unauthorized.status_code, 403)
         self.assertEqual(private_target.status_code, 422)
 
         with patch(
@@ -591,16 +758,19 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
         ):
             private_dns_target = self.client.post(
                 "/websites",
+                headers=headers,
                 json={
                     "name": "Private DNS target",
                     "url": "https://owned.example.org/",
                     "environment": "production",
-                    "authorized": True,
                 },
             )
         self.assertEqual(private_dns_target.status_code, 422)
 
     def test_registration_reports_dns_resolution_failures_without_persisting(self):
+        login = self.sign_in()
+        self.assertEqual(login.status_code, 200, login.text)
+        headers = self.operator_headers(login.json()["csrf_token"])
         with patch(
             "app.monitoring.url_safety.dns.resolver.Resolver",
             return_value=FakeDnsResolver(
@@ -610,11 +780,11 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
         ):
             temporary_dns_failure = self.client.post(
                 "/websites",
+                headers=headers,
                 json={
                     "name": "Google",
                     "url": "https://google.com/",
                     "environment": "production",
-                    "authorized": True,
                 },
             )
 
@@ -631,11 +801,11 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
         ):
             missing_hostname = self.client.post(
                 "/websites",
+                headers=headers,
                 json={
                     "name": "Missing site",
                     "url": "https://missing.example.com/",
                     "environment": "production",
-                    "authorized": True,
                 },
             )
 

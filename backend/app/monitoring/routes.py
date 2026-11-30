@@ -1,11 +1,16 @@
 import logging
 import re
 
-from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 from pydantic import BaseModel, Field
 from pymongo.errors import PyMongoError
 
+from ..config import get_settings
 from ..database import DatabaseNotConfiguredError
+from ..operator_auth import (
+    authenticate_operator_session,
+    require_secure_transport,
+)
 from .repository import (
     MAX_REGISTERED_WEBSITES,
     create_website,
@@ -34,7 +39,29 @@ class WebsiteRegistration(BaseModel):
     url: str = Field(min_length=1, max_length=2048)
     environment: str = Field(min_length=1, max_length=50)
     interval_seconds: int = Field(default=300, ge=60, le=86400)
-    authorized: bool
+
+
+def _require_operator_session(request: Request):
+    try:
+        settings = get_settings()
+    except ValueError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Website monitoring is unavailable due to invalid configuration.",
+        ) from error
+
+    require_secure_transport(request, settings)
+    session = authenticate_operator_session(
+        request,
+        csrf_required=request.method not in {"GET", "HEAD", "OPTIONS"},
+    )
+    if session is None:
+        raise HTTPException(
+            status_code=401,
+            detail="A valid operator session is required.",
+            headers={"WWW-Authenticate": "Session"},
+        )
+    return session
 
 
 def _database_call(operation, *args, **kwargs):
@@ -56,15 +83,14 @@ def _database_call(operation, *args, **kwargs):
 
 
 @router.post("/websites", status_code=201)
-def register_website(request: WebsiteRegistration):
-    if not request.authorized:
-        raise HTTPException(
-            status_code=403,
-            detail="Confirm authorization to monitor this website.",
-        )
+def register_website(
+    request: Request,
+    registration: WebsiteRegistration,
+):
+    _require_operator_session(request)
 
-    name = request.name.strip()
-    environment = request.environment.strip()
+    name = registration.name.strip()
+    environment = registration.environment.strip()
     if not name or not ENVIRONMENT_PATTERN.fullmatch(environment):
         raise HTTPException(
             status_code=422,
@@ -72,7 +98,7 @@ def register_website(request: WebsiteRegistration):
         )
 
     try:
-        safe_url = validate_public_website_url(request.url.strip())
+        safe_url = validate_public_website_url(registration.url.strip())
     except UnsafeWebsiteUrl as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except WebsiteDnsResolutionError as error:
@@ -86,13 +112,14 @@ def register_website(request: WebsiteRegistration):
         name,
         safe_url,
         environment,
-        request.interval_seconds,
+        registration.interval_seconds,
     )
     return {"website": website}
 
 
 @router.get("/websites")
-def read_websites():
+def read_websites(request: Request):
+    _require_operator_session(request)
     websites = _database_call(
         list_websites,
         MAX_REGISTERED_WEBSITES,
@@ -103,16 +130,20 @@ def read_websites():
 
 @router.get("/monitoring/alerts")
 def read_monitoring_alerts(
+    request: Request,
     limit: int = Query(default=50, ge=1, le=100),
 ):
+    _require_operator_session(request)
     return {"alerts": _database_call(list_alerts, limit)}
 
 
 @router.get("/websites/{website_id}/history")
 def read_website_history(
+    request: Request,
     website_id: str = Path(pattern=WEBSITE_ID_PATTERN.pattern),
     limit: int = Query(default=50, ge=1, le=100),
 ):
+    _require_operator_session(request)
     website = _database_call(get_website, website_id)
     if website is None:
         raise HTTPException(status_code=404, detail="Website was not found.")
@@ -123,8 +154,10 @@ def read_website_history(
 
 @router.get("/websites/{website_id}")
 def read_website(
+    request: Request,
     website_id: str = Path(pattern=WEBSITE_ID_PATTERN.pattern),
 ):
+    _require_operator_session(request)
     website = _database_call(get_website, website_id)
     if website is None:
         raise HTTPException(status_code=404, detail="Website was not found.")
@@ -133,7 +166,9 @@ def read_website(
 
 @router.delete("/websites/{website_id}", status_code=204)
 def remove_website(
+    request: Request,
     website_id: str = Path(pattern=WEBSITE_ID_PATTERN.pattern),
 ):
+    _require_operator_session(request)
     if not _database_call(delete_website, website_id):
         raise HTTPException(status_code=404, detail="Website was not found.")

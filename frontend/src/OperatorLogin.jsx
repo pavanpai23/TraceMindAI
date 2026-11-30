@@ -14,6 +14,11 @@ export default function OperatorLogin({ activeTab, onNavigate }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const protectedFeature = {
+    "Website Monitoring": "website monitoring",
+    "Agent Analysis": "agent analysis",
+    "Agent Management": "agent management",
+  }[activeTab] || "protected features";
 
   const submit = async (event) => {
     event.preventDefault();
@@ -48,7 +53,7 @@ export default function OperatorLogin({ activeTab, onNavigate }) {
         </div>
         <h1>Operator sign in</h1>
         <p className="operator-login-description">
-          Authenticate to view protected {activeTab === "Agent Analysis" ? "agent analysis" : "agent management"} information.
+          Authenticate to view protected {protectedFeature} information.
         </p>
         {error && <p className="operator-login-error" role="alert">{error}</p>}
         {status === "unavailable" ? (

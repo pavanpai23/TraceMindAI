@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import axios from "axios";
 import {
   Activity,
   AlertTriangle,
@@ -22,15 +21,19 @@ import {
   Server,
   ChartNoAxesCombined,
 } from "lucide-react";
-import { API_BASE_URL } from "./apiConfig";
+import {
+  deleteWebsite,
+  getMonitoringDashboard,
+  getWebsiteDetails,
+  registerWebsite,
+  getWebsiteHistory,
+} from "./services/websiteMonitoringApi.js";
 
-const API = API_BASE_URL;
 const EMPTY_FORM = {
   name: "",
   url: "",
   environment: "production",
   interval_seconds: "300",
-  authorized: false,
 };
 
 function formatTime(value) {
@@ -105,10 +108,7 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
     let active = true;
     const loadDashboard = async () => {
       try {
-        const [websiteResponse, alertResponse] = await Promise.all([
-          axios.get(`${API}/websites`, { timeout: 10000 }),
-          axios.get(`${API}/monitoring/alerts?limit=20`, { timeout: 10000 }),
-        ]);
+        const [websiteResponse, alertResponse] = await getMonitoringDashboard();
         if (
           !Array.isArray(websiteResponse.data?.websites) ||
           !Array.isArray(alertResponse.data?.alerts)
@@ -149,12 +149,8 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
     const loadWebsite = async () => {
       try {
         const [websiteResponse, historyResponse] = await Promise.all([
-          axios.get(`${API}/websites/${selectedWebsiteId}`, {
-            timeout: 10000,
-          }),
-          axios.get(`${API}/websites/${selectedWebsiteId}/history?limit=100`, {
-            timeout: 10000,
-          }),
+          getWebsiteDetails(selectedWebsiteId),
+          getWebsiteHistory(selectedWebsiteId),
         ]);
         if (!Array.isArray(historyResponse.data?.history)) {
           throw new Error("The website history response was invalid.");
@@ -208,7 +204,7 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
     setSaving(true);
     setDashboardError("");
     try {
-      await axios.post(`${API}/websites`, {
+      await registerWebsite({
         ...form,
         interval_seconds: Number(form.interval_seconds),
       });
@@ -227,7 +223,7 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
     setDeletingWebsiteId(websiteId);
     setDashboardError("");
     try {
-      await axios.delete(`${API}/websites/${websiteId}`);
+      await deleteWebsite(websiteId);
       setWebsites((items) =>
         items.filter((website) => website.website_id !== websiteId),
       );
@@ -584,17 +580,6 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
                     <option value="900">Every 15 minutes</option>
                     <option value="3600">Every hour</option>
                   </select>
-                </label>
-                <label className="monitor-consent">
-                  <input
-                    type="checkbox"
-                    required
-                    checked={form.authorized}
-                    onChange={(event) =>
-                      setForm({ ...form, authorized: event.target.checked })
-                    }
-                  />
-                  I am authorized to monitor this website.
                 </label>
                 <button
                   className="primary-btn"
