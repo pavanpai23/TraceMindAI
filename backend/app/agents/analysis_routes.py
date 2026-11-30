@@ -1,7 +1,8 @@
 import re
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, Path, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from fastapi.security import HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .analysis_repository import (
@@ -19,7 +20,11 @@ from .routes import _database_call, authorize_agent_or_operator
 from .security import AGENT_ID_PATTERN
 
 
-router = APIRouter(tags=["agent log analysis"])
+agent_bearer_scheme = HTTPBearer(auto_error=False)
+router = APIRouter(
+    tags=["agent log analysis"],
+    dependencies=[Depends(agent_bearer_scheme)],
+)
 APPLICATION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 ENVIRONMENT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,49}$")
 ANALYSIS_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")

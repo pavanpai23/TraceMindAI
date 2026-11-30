@@ -39,6 +39,7 @@ import {
   listAgentAnalyses,
   listAgents,
   revokeAgent,
+  startAgentAnalysis,
 } from "./services/agentApi";
 import "./AgentDashboard.css";
 
@@ -427,6 +428,7 @@ function AnalysisDetail({ entry, result, loading, error }) {
       </div>
     );
   }
+  if (error) return <p className="agent-error" role="alert">{error}</p>;
   if (entry.status !== "completed") {
     return (
       <div className="agent-detail-message">
@@ -442,7 +444,6 @@ function AnalysisDetail({ entry, result, loading, error }) {
   if (loading) {
     return <div className="agent-loading"><LoaderCircle size={20} className="agent-spinner" /> Loading analysis details...</div>;
   }
-  if (error) return <p className="agent-error" role="alert">{error}</p>;
   if (!result?.result) {
     return <div className="agent-empty-state"><p>No analysis result was returned.</p></div>;
   }
@@ -655,6 +656,14 @@ function AgentAnalysis({ agents, agentError, loadingAgents, retryAgents }) {
   const [selectedAgent, setSelectedAgent] = useState("");
   const [applicationId, setApplicationId] = useState("all");
   const [environment, setEnvironment] = useState("all");
+  const [analysisApplicationId, setAnalysisApplicationId] = useState("");
+  const [analysisEnvironment, setAnalysisEnvironment] = useState("");
+  const [batchLimit, setBatchLimit] = useState(5);
+  const [batchOffset, setBatchOffset] = useState(0);
+  const [submissionLoading, setSubmissionLoading] = useState(false);
+  const [submissionError, setSubmissionError] = useState("");
+  const [submissionNotice, setSubmissionNotice] = useState("");
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [historyResult, setHistoryResult] = useState({
     key: "",
     analyses: [],
@@ -669,10 +678,12 @@ function AgentAnalysis({ agents, agentError, loadingAgents, retryAgents }) {
   const activeAgent = agents.some((agent) => agent.agent_id === selectedAgent)
     ? selectedAgent
     : agents[0]?.agent_id || "";
+  const selectedAgentRecord = agents.find((agent) => agent.agent_id === activeAgent);
   const historyRequestKey = [
     activeAgent,
     applicationId,
     environment,
+    historyRevision,
   ].join(":");
 
   useEffect(() => {
@@ -702,7 +713,6 @@ function AgentAnalysis({ agents, agentError, loadingAgents, retryAgents }) {
   const historyError = historyIsCurrent ? historyResult.error : "";
   const historyLoading =
     Boolean(activeAgent) && !agentError && !historyIsCurrent;
-  const selectedAgentRecord = agents.find((agent) => agent.agent_id === activeAgent);
   const applicationOptions = useMemo(
     () => [...new Set(agents.map((agent) => agent.application_id).filter(Boolean))].sort(),
     [agents],
@@ -728,6 +738,46 @@ function AgentAnalysis({ agents, agentError, loadingAgents, retryAgents }) {
   const selectedEntry = history.find((item) => item.analysis_id === selectedAnalysisId);
   const selectedAnalysisStatus = selectedEntry?.status;
 
+  const submitAnalysis = async (event) => {
+    event.preventDefault();
+    if (!activeAgent || submissionLoading) return;
+    setSubmissionLoading(true);
+    setSubmissionError("");
+    setSubmissionNotice("");
+    try {
+      const receipt = await startAgentAnalysis(activeAgent, {
+        application_id: analysisApplicationId.trim() || undefined,
+        environment: analysisEnvironment.trim() || undefined,
+        batch_limit: Number(batchLimit),
+        batch_offset: Number(batchOffset),
+      });
+      setSelectedAnalysisId(receipt.analysis_id);
+      setDetail(null);
+      setDetailError("");
+      setDetailLoading(false);
+      setHistoryRevision((revision) => revision + 1);
+      setSubmissionNotice(
+        receipt.duplicate
+          ? `An analysis for these batches already exists (${receipt.status}); it has been selected.`
+          : `Analysis queued for ${receipt.source_record_count} log record(s).`,
+      );
+      if (receipt.status === "completed") {
+        setDetailLoading(true);
+        try {
+          setDetail(await getAgentAnalysis(activeAgent, receipt.analysis_id));
+        } catch (error) {
+          setDetailError(errorMessage(error));
+        } finally {
+          setDetailLoading(false);
+        }
+      }
+    } catch (error) {
+      setSubmissionError(errorMessage(error));
+    } finally {
+      setSubmissionLoading(false);
+    }
+  };
+
   const openAnalysis = async (entry) => {
     setSelectedAnalysisId(entry.analysis_id);
     setDetail(null);
@@ -747,6 +797,7 @@ function AgentAnalysis({ agents, agentError, loadingAgents, retryAgents }) {
   const resetSelection = () => {
     setSelectedAnalysisId("");
     setDetail(null);
+    setDetailLoading(false);
     setDetailError("");
     setPage(0);
   };
@@ -769,6 +820,11 @@ function AgentAnalysis({ agents, agentError, loadingAgents, retryAgents }) {
           selectedAnalysisId,
         );
         if (!active) return;
+        const completedResult = latest.status === "completed"
+          ? await getAgentAnalysis(activeAgent, latest.analysis_id)
+          : null;
+        if (!active) return;
+        setDetailError("");
         setHistoryResult((current) => ({
           ...current,
           analyses: current.analyses.map((item) =>
@@ -776,13 +832,16 @@ function AgentAnalysis({ agents, agentError, loadingAgents, retryAgents }) {
           ),
         }));
         if (latest.status === "completed") {
-          const response = await getAgentAnalysis(activeAgent, latest.analysis_id);
-          if (active) setDetail(response);
+          setDetail(completedResult);
+          setSubmissionNotice("Analysis completed and history was refreshed.");
+          setHistoryRevision((revision) => revision + 1);
+        } else if (latest.status === "failed") {
+          clearInterval(interval);
         }
       } catch (error) {
         if (active) {
           setDetailError(errorMessage(error));
-          if (error instanceof AgentApiError && [401, 403, 503].includes(error.status)) {
+          if (error instanceof AgentApiError && [401, 403, 404, 503].includes(error.status)) {
             clearInterval(interval);
           }
         }
@@ -835,6 +894,12 @@ function AgentAnalysis({ agents, agentError, loadingAgents, retryAgents }) {
                 onChange={(event) => {
                   resetSelection();
                   setSelectedAgent(event.target.value);
+                  setAnalysisApplicationId("");
+                  setAnalysisEnvironment("");
+                  setBatchLimit(5);
+                  setBatchOffset(0);
+                  setSubmissionError("");
+                  setSubmissionNotice("");
                 }}
               >
                 {agents.map((agent) => (
@@ -870,6 +935,75 @@ function AgentAnalysis({ agents, agentError, loadingAgents, retryAgents }) {
                 {environmentOptions.map((value) => <option key={value} value={value}>{value}</option>)}
               </select>
             </label>
+          </section>
+
+          <section className="panel agent-panel">
+            <div className="panel-heading">
+              <div>
+                <h3>Start Analysis</h3>
+                <p>Analyze newly uploaded batches for the selected agent.</p>
+              </div>
+              <ChartNoAxesCombined size={21} />
+            </div>
+            <form className="agent-analysis-form" onSubmit={submitAnalysis}>
+              <div className="agent-analysis-form-fields">
+                <label>
+                  Application filter
+                  <input
+                    maxLength={64}
+                    value={analysisApplicationId}
+                    onChange={(event) => setAnalysisApplicationId(event.target.value)}
+                    placeholder={`Default: ${selectedAgentRecord?.application_id || "agent application"}`}
+                  />
+                </label>
+                <label>
+                  Environment filter
+                  <input
+                    maxLength={50}
+                    value={analysisEnvironment}
+                    onChange={(event) => setAnalysisEnvironment(event.target.value)}
+                    placeholder={`Default: ${selectedAgentRecord?.environment || "agent environment"}`}
+                  />
+                </label>
+                <label>
+                  Batch limit (1–10)
+                  <input
+                    type="number"
+                    min="1"
+                    max="10"
+                    required
+                    value={batchLimit}
+                    onChange={(event) => setBatchLimit(event.target.value)}
+                  />
+                </label>
+                <label>
+                  Batch offset
+                  <input
+                    type="number"
+                    min="0"
+                    max="10000"
+                    required
+                    value={batchOffset}
+                    onChange={(event) => setBatchOffset(event.target.value)}
+                  />
+                </label>
+              </div>
+              <p className="agent-footnote">
+                Leave application or environment blank to use the selected agent's registered value.
+                Batches are ordered newest first; offset counts matching batches from newest.
+              </p>
+              <button
+                className="agent-start-btn"
+                type="submit"
+                disabled={submissionLoading || !activeAgent}
+              >
+                {submissionLoading ? (
+                  <><LoaderCircle size={16} className="agent-spinner" /> Submitting...</>
+                ) : "Start Analysis"}
+              </button>
+            </form>
+            {submissionError && <p className="agent-error" role="alert">{submissionError}</p>}
+            {submissionNotice && <p className="agent-submit-notice" role="status">{submissionNotice}</p>}
           </section>
 
           <p className="agent-history-scope">

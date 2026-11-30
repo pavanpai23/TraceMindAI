@@ -55,7 +55,8 @@ def ensure_analysis_indexes(database):
             ("agent_id", ASCENDING),
             ("application_id", ASCENDING),
             ("environment", ASCENDING),
-            ("received_at", ASCENDING),
+            ("received_at", DESCENDING),
+            ("batch_id", DESCENDING),
         ]
     )
 
@@ -115,7 +116,12 @@ def select_source_batches(
                 "received_at": 1,
             },
         )
-        .sort("received_at", ASCENDING)
+        .sort(
+            [
+                ("received_at", DESCENDING),
+                ("batch_id", DESCENDING),
+            ]
+        )
         .skip(batch_offset)
         .limit(batch_limit)
         .batch_size(1)

@@ -1,5 +1,5 @@
 import axios from "axios";
-import { API_BASE_URL } from "../apiConfig";
+import { API_BASE_URL } from "../apiConfig.js";
 
 let csrfToken = "";
 

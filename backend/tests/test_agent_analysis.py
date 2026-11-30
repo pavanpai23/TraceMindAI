@@ -40,11 +40,13 @@ class FakeCursor:
     def __init__(self, documents):
         self.documents = documents
 
-    def sort(self, field, direction):
-        self.documents.sort(
-            key=lambda item: item.get(field),
-            reverse=direction < 0,
-        )
+    def sort(self, field, direction=None):
+        sort_fields = field if isinstance(field, list) else [(field, direction)]
+        for name, order in reversed(sort_fields):
+            self.documents.sort(
+                key=lambda item: item.get(name),
+                reverse=order < 0,
+            )
         return self
 
     def limit(self, count):
@@ -312,7 +314,10 @@ class AgentAnalysisTests(unittest.TestCase):
             received_to=now + timedelta(minutes=1),
             batch_limit=1,
         )
-        self.assertEqual(selection["source_batch_ids"], [source["batch_id"]])
+        self.assertEqual(
+            selection["source_batch_ids"],
+            [second_source["batch_id"]],
+        )
         self.assertEqual(selection["record_count"], 3)
         self.assertLess(selection["input_bytes"], 5 * 1024 * 1024)
         next_selection = select_source_batches(
@@ -324,7 +329,7 @@ class AgentAnalysisTests(unittest.TestCase):
         )
         self.assertEqual(
             next_selection["source_batch_ids"],
-            [second_source["batch_id"]],
+            [source["batch_id"]],
         )
         self.assertEqual(
             self.database["collected_log_batches"].documents,
@@ -404,6 +409,109 @@ class AgentAnalysisTests(unittest.TestCase):
             receipt["analysis_id"],
         )
         self.assertTrue(repeated_after_completion.json()["duplicate"])
+
+    def test_default_analysis_includes_newest_uploaded_batch(self):
+        base_time = datetime(2026, 11, 26, 10, 0, tzinfo=timezone.utc)
+        for index in range(5):
+            self._seed_batch(
+                batch_id=f"{index:032x}",
+                received_at=base_time + timedelta(seconds=index),
+            )
+        newest = self._seed_batch(
+            batch_id="e" * 32,
+            received_at=base_time + timedelta(seconds=5),
+        )
+
+        response = self._start_analysis()
+
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(
+            response.json()["source_batch_ids"][0],
+            newest["batch_id"],
+        )
+        self.assertIn(newest["batch_id"], response.json()["source_batch_ids"])
+
+    def test_analysis_endpoint_documents_http_bearer_authentication(self):
+        schema = app.openapi()
+        bearer = schema["components"]["securitySchemes"]["HTTPBearer"]
+        operation = schema["paths"]["/agents/{agent_id}/analyses"]["post"]
+
+        self.assertEqual(bearer["type"], "http")
+        self.assertEqual(bearer["scheme"], "bearer")
+        self.assertIn({"HTTPBearer": []}, operation["security"])
+
+    def test_agent_bearer_precedes_session_csrf_for_render_swagger(self):
+        self._seed_batch()
+        self.client.cookies.set("tracemind_operator_session", "x" * 43)
+        with patch(
+            "app.agents.routes.authenticate_operator_session",
+            side_effect=AssertionError("Agent Bearer auth must take precedence."),
+        ):
+            response = self.client.post(
+                f"/agents/{AGENT_A}/analyses",
+                headers={
+                    **self._agent_headers(),
+                    "Origin": "https://tracemindai-gd46.onrender.com",
+                },
+                json={},
+            )
+
+        self.assertEqual(response.status_code, 202, response.text)
+
+    def test_analysis_submission_still_requires_authentication(self):
+        response = self.client.post(
+            f"/agents/{AGENT_A}/analyses",
+            json={},
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.headers["www-authenticate"], "Bearer")
+
+    def test_analysis_submission_applies_filters_limit_and_offset(self):
+        now = datetime.now(timezone.utc)
+        older = self._seed_batch(
+            batch_id="a" * 32,
+            received_at=now,
+        )
+        self._seed_batch(
+            batch_id="d" * 32,
+            received_at=now + timedelta(seconds=1),
+        )
+        self._seed_batch(
+            batch_id="e" * 32,
+            received_at=now - timedelta(seconds=1),
+            application_id="another-app",
+        )
+        self._seed_batch(
+            batch_id="f" * 32,
+            received_at=now + timedelta(seconds=2),
+            environment="production",
+        )
+        self._seed_batch(
+            agent_id=AGENT_B,
+            batch_id="1" * 32,
+            received_at=now,
+            application_id="billing",
+        )
+
+        response = self._start_analysis(
+            body={
+                "application_id": APPLICATION_ID,
+                "environment": ENVIRONMENT,
+                "received_from": (now - timedelta(minutes=1)).isoformat(),
+                "received_to": (now + timedelta(minutes=1)).isoformat(),
+                "batch_limit": 1,
+                "batch_offset": 1,
+            },
+        )
+
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(
+            response.json()["source_batch_ids"],
+            [older["batch_id"]],
+        )
+        self.assertEqual(response.json()["batch_offset"], 1)
+        self.assertEqual(response.json()["next_batch_offset"], 2)
 
     def test_history_totals_and_selected_result_use_distinct_record_scopes(self):
         shared_batch_id = "c" * 32
@@ -570,6 +678,22 @@ class AgentAnalysisTests(unittest.TestCase):
         with patch("app.agents.analysis_worker.WORKER_POLL_SECONDS", 0.01):
             final_status = asyncio.run(run_worker())
         self.assertEqual(final_status, "completed")
+
+    def test_expired_processing_lease_is_reclaimed_after_restart(self):
+        self._seed_batch()
+        response = self._start_analysis()
+        first_claim = claim_next_agent_analysis()
+        stored_job = self.database["agent_analyses"].documents[0]
+        previous_lease = first_claim["lease_token"]
+        stored_job["lease_until"] = datetime.now(timezone.utc) - timedelta(
+            seconds=1
+        )
+
+        recovered = claim_next_agent_analysis()
+
+        self.assertEqual(recovered["analysis_id"], response.json()["analysis_id"])
+        self.assertNotEqual(recovered["lease_token"], previous_lease)
+        self.assertEqual(recovered["attempts"], 2)
 
     def test_agent_cannot_start_or_read_another_agents_analysis(self):
         self._seed_batch()

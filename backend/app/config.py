@@ -27,6 +27,7 @@ class Settings:
     operator_session_cookie_secure: bool
     tracemind_environment: str
     frontend_origins: tuple[str, ...]
+    trusted_origins: tuple[str, ...]
 
 
 def _environment():
@@ -47,6 +48,35 @@ def _parse_bool(name, value):
     raise ValueError(f"{name} must be true or false.")
 
 
+def _normalize_origin(value, environment, variable_name):
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError(
+            f"{variable_name} contains an invalid origin."
+        ) from error
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or port is not None and not 1 <= port <= 65535
+    ):
+        raise ValueError(f"{variable_name} contains an invalid origin.")
+    if parsed.scheme == "http" and (
+        environment == "production"
+        or parsed.hostname.lower() not in {"localhost", "127.0.0.1", "::1"}
+    ):
+        raise ValueError(
+            "HTTP frontend origins are allowed only for local development."
+        )
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
 def get_frontend_origins():
     environment = _environment()
     configured = os.getenv("FRONTEND_ORIGINS", "").strip()
@@ -60,32 +90,26 @@ def get_frontend_origins():
 
     origins = []
     for value in values:
-        try:
-            parsed = urlsplit(value)
-            port = parsed.port
-        except ValueError as error:
-            raise ValueError("FRONTEND_ORIGINS contains an invalid origin.") from error
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.path not in {"", "/"}
-            or parsed.query
-            or parsed.fragment
-            or port is not None and not 1 <= port <= 65535
-        ):
-            raise ValueError("FRONTEND_ORIGINS contains an invalid origin.")
-        if parsed.scheme == "http" and (
-            environment == "production"
-            or parsed.hostname.lower() not in {"localhost", "127.0.0.1", "::1"}
-        ):
-            raise ValueError(
-                "HTTP frontend origins are allowed only for local development."
-            )
-        origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        origin = _normalize_origin(value, environment, "FRONTEND_ORIGINS")
         if origin not in origins:
             origins.append(origin)
+    return tuple(origins)
+
+
+def get_trusted_origins():
+    environment = _environment()
+    origins = list(get_frontend_origins())
+    render_external_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    if render_external_url:
+        render_origin = _normalize_origin(
+            render_external_url,
+            environment,
+            "RENDER_EXTERNAL_URL",
+        )
+        if not render_origin.startswith("https://"):
+            raise ValueError("RENDER_EXTERNAL_URL must use HTTPS.")
+        if render_origin not in origins:
+            origins.append(render_origin)
     return tuple(origins)
 
 
@@ -166,4 +190,5 @@ def get_settings():
         operator_session_cookie_secure=cookie_secure,
         tracemind_environment=environment,
         frontend_origins=get_frontend_origins(),
+        trusted_origins=get_trusted_origins(),
     )

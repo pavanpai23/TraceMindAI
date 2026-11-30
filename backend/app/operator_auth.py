@@ -193,7 +193,12 @@ def _check_login_rate_limit(request, username):
 
 def _require_allowed_origin(request, settings):
     origin = request.headers.get("origin")
-    if not origin or origin not in settings.frontend_origins:
+    trusted_origins = getattr(
+        settings,
+        "trusted_origins",
+        settings.frontend_origins,
+    )
+    if not origin or origin not in trusted_origins:
         _http_error(403, "The request origin is not allowed.")
 
 

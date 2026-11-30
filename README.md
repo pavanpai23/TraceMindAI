@@ -24,7 +24,8 @@ npm run dev
 The frontend expects the API at `http://localhost:8000`; the development UI is
 served at `http://localhost:5173`. The default host is kept consistent so
 development session cookies remain same-site. Set `VITE_API_BASE_URL` when
-using a different backend host.
+using a different backend host. For the deployed frontend, set
+`VITE_API_BASE_URL=https://tracemindai-gd46.onrender.com` in Vercel.
 
 ## MongoDB Atlas analysis history
 
@@ -167,6 +168,17 @@ trusted TLS-terminating reverse proxy. Production configuration rejects HTTP
 origins and non-Secure session cookies, and authenticated operator/agent
 requests require an HTTPS request scheme. When TLS terminates at a proxy,
 configure Uvicorn to trust forwarded scheme headers only from that proxy.
+For the deployed dashboard, include
+`https://trace-mind-ai-eight.vercel.app` in `FRONTEND_ORIGINS`. Render supplies
+`RENDER_EXTERNAL_URL` automatically; the backend trusts that exact HTTPS
+origin for same-origin operator CSRF checks in Render-hosted Swagger, but does
+not add it to CORS. CORS remains restricted to `FRONTEND_ORIGINS`.
+
+Agent-analysis endpoints document an HTTP Bearer scheme in Swagger. Use the
+selected agent's existing token with **Authorize**; agent Bearer authentication
+is evaluated independently of operator-session cookies. Operator sessions
+continue to require their CSRF token for state-changing session-authenticated
+requests.
 
 The bootstrap bearer credential (`AGENT_REGISTRATION_TOKEN`) remains a
 separate provisioning credential. Registration and token rotation continue
@@ -200,9 +212,16 @@ python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
 ```
 
+Run agent tests from `agent`:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
 Run frontend checks from `frontend`:
 
 ```powershell
 npm run lint
+npm test
 npm run build
 ```

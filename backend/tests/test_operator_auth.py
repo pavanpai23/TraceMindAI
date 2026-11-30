@@ -26,6 +26,7 @@ from app.operator_repository import (
 OPERATOR_USERNAME = "trace.operator"
 OPERATOR_PASSWORD = "correct horse battery staple 2048"
 FRONTEND_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
+RENDER_ORIGIN = "https://tracemindai-gd46.onrender.com"
 
 
 class FakeCollection:
@@ -106,6 +107,7 @@ class OperatorAuthenticationTests(unittest.TestCase):
             operator_session_ttl_seconds=3600,
             operator_session_cookie_secure=False,
             frontend_origins=FRONTEND_ORIGINS,
+            trusted_origins=(*FRONTEND_ORIGINS, RENDER_ORIGIN),
             agent_registration_token="test-operator-bearer-" + ("x" * 36),
         )
         self.repository_patch = patch(
@@ -276,10 +278,24 @@ class OperatorAuthenticationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(self.database["operator_sessions"].documents, [])
 
+    def test_render_swagger_origin_is_trusted_for_session_csrf(self):
+        login_response = self.sign_in()
+        self.assertEqual(login_response.status_code, 200, login_response.text)
+
+        response = self.client.post(
+            "/operator/logout",
+            headers={
+                "Origin": RENDER_ORIGIN,
+                "X-CSRF-Token": login_response.json()["csrf_token"],
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+
     def test_production_auth_requires_https_and_marks_cookies_secure(self):
         self.settings.tracemind_environment = "production"
         self.settings.operator_session_cookie_secure = True
         self.settings.frontend_origins = ("https://dashboard.example",)
+        self.settings.trusted_origins = self.settings.frontend_origins
         payload = {
             "username": OPERATOR_USERNAME,
             "password": OPERATOR_PASSWORD,

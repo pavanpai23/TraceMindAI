@@ -1,4 +1,4 @@
-import client from "./apiClient";
+import client from "./apiClient.js";
 
 export class AgentApiError extends Error {
   constructor(message, status = null) {
@@ -10,6 +10,13 @@ export class AgentApiError extends Error {
 
 function requestFailed(error, fallback) {
   const status = error.response?.status ?? null;
+  const detail = error.response?.data?.detail;
+  const backendMessage =
+    typeof detail === "string"
+      ? detail
+      : typeof detail?.message === "string"
+        ? detail.message
+        : "";
   if (status === 401 || status === 403) {
     if (status === 401) {
       window.dispatchEvent(new Event("operator-session-expired"));
@@ -24,6 +31,24 @@ function requestFailed(error, fallback) {
   if (status === 503) {
     return new AgentApiError(
       "Agent management is temporarily unavailable. Check backend configuration and database connectivity.",
+      status,
+    );
+  }
+  if (status === 404) {
+    return new AgentApiError(
+      "The selected agent or analysis could not be found. Refresh the agent list and try again.",
+      status,
+    );
+  }
+  if (status === 422) {
+    return new AgentApiError(
+      backendMessage || "The selected filters contain no analyzable log batches.",
+      status,
+    );
+  }
+  if (status === 500) {
+    return new AgentApiError(
+      "The backend could not complete this agent request. Try again later or check backend logs.",
       status,
     );
   }
@@ -76,6 +101,24 @@ export async function listAgentAnalyses(agentId, filters = {}, signal) {
     throw new AgentApiError("The agent analysis history response was invalid.");
   }
   return data.analyses;
+}
+
+export async function startAgentAnalysis(agentId, filters) {
+  let data;
+  try {
+    const response = await client.post(`/agents/${agentId}/analyses`, filters);
+    data = response.data;
+  } catch (error) {
+    throw requestFailed(error, "Unable to submit agent analysis.");
+  }
+  if (
+    typeof data?.analysis_id !== "string" ||
+    typeof data?.status !== "string" ||
+    !Array.isArray(data?.source_batch_ids)
+  ) {
+    throw new AgentApiError("The agent analysis submission response was invalid.");
+  }
+  return data;
 }
 
 export async function getAgentAnalysis(agentId, analysisId, signal) {

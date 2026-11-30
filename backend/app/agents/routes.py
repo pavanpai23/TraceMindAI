@@ -114,6 +114,13 @@ def authorize_agent_or_operator(request, agent_id):
         if verify_operator_token(match.group(1), expected):
             _require_operator(request)
             return None
+        agent = _authenticate_agent(request)
+        if agent["agent_id"] != agent_id:
+            raise HTTPException(
+                status_code=403,
+                detail="The token is not authorized for this agent's data.",
+            )
+        return agent
 
     operator_session = authenticate_operator_session(
         request,

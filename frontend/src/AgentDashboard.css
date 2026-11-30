@@ -304,6 +304,68 @@
   min-width: 210px;
 }
 
+.agent-analysis-form {
+  display: grid;
+  gap: 12px;
+}
+
+.agent-analysis-form-fields {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.agent-analysis-form label {
+  display: grid;
+  min-width: 0;
+  gap: 7px;
+  color: #9ba9bd;
+  font-size: 11px;
+}
+
+.agent-analysis-form input {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #2c394d;
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #0c1420;
+  color: #dce5f2;
+  outline: none;
+}
+
+.agent-analysis-form input:focus {
+  border-color: #42b8ff;
+}
+
+.agent-start-btn {
+  display: inline-flex;
+  width: fit-content;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 1px solid #2c91c9;
+  border-radius: 8px;
+  padding: 10px 14px;
+  background: #1473a6;
+  color: #f3f9ff;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.agent-start-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.agent-submit-notice {
+  margin: 12px 0 0;
+  color: #6de0a8;
+  font-size: 12px;
+}
+
 .agent-pagination {
   display: flex;
   align-items: center;
@@ -462,6 +524,10 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .agent-analysis-form-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .agent-chart-grid {
     grid-template-columns: 1fr;
   }
@@ -491,6 +557,10 @@
   .agent-analysis-filters select {
     width: 100%;
     min-width: 0;
+  }
+
+  .agent-analysis-form-fields {
+    grid-template-columns: 1fr;
   }
 
   .agent-detail-meta {

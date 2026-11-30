@@ -76,8 +76,11 @@ are `application_id`, `environment`, `received_from`, `received_to`,
 Date filters are UTC-offset timestamps and filter batch receipt time. Each
 request is capped at 2,000 records and 5 MiB of log text; at least three valid
 records are required. The response is `202 Accepted` with a queued analysis
-ID and source batch IDs. The offset in the receipt can be used to select the
-next bounded batch window.
+ID and source batch IDs. Batches are ordered newest first, so the default
+`batch_offset=0` includes the most recently received batches; increasing the
+offset selects older matching batches. The offset in the receipt can be used
+to select the next bounded batch window. Submitting the same source batches
+again returns the existing analysis instead of creating a duplicate job.
 
 Use `GET /agents/{agent_id}/analyses` for filtered history,
 `GET /agents/{agent_id}/analyses/{analysis_id}/status` to poll processing
