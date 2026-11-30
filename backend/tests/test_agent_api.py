@@ -289,6 +289,17 @@ class AgentApiTests(unittest.TestCase):
     def test_log_ingestion_redacts_and_deduplicates_batch(self):
         agent = self.register_agent()
         batch = self.batch_payload(agent)
+        unauthenticated = self.client.post(
+            "/agents/log-batches",
+            headers={"Idempotency-Key": batch["batch_id"]},
+            json=batch,
+        )
+        self.assertEqual(unauthenticated.status_code, 401)
+        self.assertEqual(
+            unauthenticated.json()["detail"],
+            "A valid agent bearer token is required.",
+        )
+
         headers = self.agent_headers(agent)
         headers["Idempotency-Key"] = batch["batch_id"]
         first = self.client.post("/agents/log-batches", headers=headers, json=batch)

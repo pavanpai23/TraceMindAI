@@ -299,7 +299,13 @@ class OperatorAuthenticationTests(unittest.TestCase):
             json=payload,
         )
         self.assertEqual(secure.status_code, 200, secure.text)
-        self.assertIn("secure", secure.headers["set-cookie"].lower())
+        cookies = secure.headers["set-cookie"].lower()
+        self.assertIn("secure", cookies)
+        self.assertIn("samesite=none", cookies)
+
+    def test_agent_list_requires_an_operator_session(self):
+        response = self.client.get("/agents")
+        self.assertEqual(response.status_code, 401)
 
     def test_login_request_body_limit_is_enforced(self):
         response = self.client.post(
