@@ -231,6 +231,19 @@ class OperatorAuthenticationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["operator"]["username"], OPERATOR_USERNAME)
         self.assertNotIn("api_token", response.json())
+        cookies = response.headers.get_list("set-cookie")
+        session_cookie = next(
+            cookie for cookie in cookies if cookie.startswith(f"{SESSION_COOKIE}=")
+        )
+        csrf_cookie = next(
+            cookie for cookie in cookies if cookie.startswith(f"{CSRF_COOKIE}=")
+        )
+        self.assertIn("httponly", session_cookie.lower())
+        self.assertNotIn("httponly", csrf_cookie.lower())
+        for cookie in cookies:
+            self.assertIn("path=/", cookie.lower())
+            self.assertIn("samesite=lax", cookie.lower())
+            self.assertNotIn("domain=", cookie.lower())
         session_token = self.client.cookies.get(SESSION_COOKIE)
         csrf_token = response.json()["csrf_token"]
         session = self.database["operator_sessions"].documents[0]
@@ -245,7 +258,9 @@ class OperatorAuthenticationTests(unittest.TestCase):
         self.assertNotIn(session_token, repr(session))
         self.assertNotIn(csrf_token, repr(session))
         self.assertNotIn(OPERATOR_PASSWORD, repr(session))
-        self.assertIn("httponly", response.headers["set-cookie"].lower())
+        verified = self.client.get("/operator/session")
+        self.assertEqual(verified.status_code, 200, verified.text)
+        self.assertEqual(verified.json()["operator"]["username"], OPERATOR_USERNAME)
 
     def test_invalid_credentials_do_not_create_a_session(self):
         response = self.client.post(
@@ -315,9 +330,17 @@ class OperatorAuthenticationTests(unittest.TestCase):
             json=payload,
         )
         self.assertEqual(secure.status_code, 200, secure.text)
-        cookies = secure.headers["set-cookie"].lower()
-        self.assertIn("secure", cookies)
-        self.assertIn("samesite=none", cookies)
+        cookies = secure.headers.get_list("set-cookie")
+        self.assertEqual(len(cookies), 2)
+        session_cookie = next(
+            cookie for cookie in cookies if cookie.startswith(f"{SESSION_COOKIE}=")
+        )
+        for cookie in cookies:
+            self.assertIn("secure", cookie.lower())
+            self.assertIn("samesite=lax", cookie.lower())
+            self.assertIn("path=/", cookie.lower())
+            self.assertNotIn("domain=", cookie.lower())
+        self.assertIn("httponly", session_cookie.lower())
 
     def test_agent_list_requires_an_operator_session(self):
         response = self.client.get("/agents")

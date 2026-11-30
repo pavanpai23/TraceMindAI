@@ -214,9 +214,7 @@ def _cookie_options(settings):
     return {
         "path": "/",
         "secure": settings.operator_session_cookie_secure,
-        "samesite": (
-            "none" if settings.operator_session_cookie_secure else "lax"
-        ),
+        "samesite": "lax",
     }
 
 

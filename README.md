@@ -24,8 +24,9 @@ npm run dev
 The frontend expects the API at `http://localhost:8000`; the development UI is
 served at `http://localhost:5173`. The default host is kept consistent so
 development session cookies remain same-site. Set `VITE_API_BASE_URL` when
-using a different backend host. For the deployed frontend, set
-`VITE_API_BASE_URL=https://tracemindai-gd46.onrender.com` in Vercel.
+using a different backend host locally. Production builds use the same-origin
+`/api` path, which Vercel rewrites to the Render backend. This keeps operator
+session cookies first-party instead of relying on cross-site cookie support.
 
 ## MongoDB Atlas analysis history
 
@@ -169,7 +170,9 @@ origins and non-Secure session cookies, and authenticated operator/agent
 requests require an HTTPS request scheme. When TLS terminates at a proxy,
 configure Uvicorn to trust forwarded scheme headers only from that proxy.
 For the deployed dashboard, include
-`https://trace-mind-ai-eight.vercel.app` in `FRONTEND_ORIGINS`. Render supplies
+`https://trace-mind-ai-eight.vercel.app` in `FRONTEND_ORIGINS`. Vercel routes
+same-origin `/api/*` requests to `https://tracemindai-gd46.onrender.com`; no
+cross-site session cookie or Vercel API URL variable is required. Render supplies
 `RENDER_EXTERNAL_URL` automatically; the backend trusts that exact HTTPS
 origin for same-origin operator CSRF checks in Render-hosted Swagger, but does
 not add it to CORS. CORS remains restricted to `FRONTEND_ORIGINS`.

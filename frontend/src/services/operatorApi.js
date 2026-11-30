@@ -1,4 +1,4 @@
-import client, { setCsrfToken } from "./apiClient";
+import client, { setCsrfToken } from "./apiClient.js";
 
 export class OperatorApiError extends Error {
   constructor(message, status = null) {
@@ -43,14 +43,15 @@ export async function getOperatorSession() {
 }
 
 export async function loginOperator(username, password) {
+  setCsrfToken("");
   try {
     const response = await client.post("/operator/login", { username, password });
     setCsrfToken(response.data?.csrf_token);
-    return response.data;
   } catch (error) {
     setCsrfToken("");
     throw safeError(error, "Unable to sign in.");
   }
+  return getOperatorSession();
 }
 
 export async function logoutOperator() {
