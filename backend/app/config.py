@@ -20,6 +20,7 @@ class Settings:
     mongodb_uri: str
     mongodb_database: str
     mongodb_server_selection_timeout_ms: int
+    agent_offline_timeout_seconds: int
     agent_registration_token: str
     operator_username: str
     operator_password_hash: str
@@ -139,6 +140,19 @@ def get_settings():
             "MONGODB_SERVER_SELECTION_TIMEOUT_MS must be between 100 and 60000."
         )
 
+    try:
+        agent_offline_timeout_seconds = int(
+            os.getenv("AGENT_OFFLINE_TIMEOUT_SECONDS", "90")
+        )
+    except ValueError as error:
+        raise ValueError(
+            "AGENT_OFFLINE_TIMEOUT_SECONDS must be an integer."
+        ) from error
+    if not 30 <= agent_offline_timeout_seconds <= 3600:
+        raise ValueError(
+            "AGENT_OFFLINE_TIMEOUT_SECONDS must be between 30 and 3600."
+        )
+
     registration_token = os.getenv("AGENT_REGISTRATION_TOKEN", "")
     if registration_token and not re.fullmatch(
         r"[\x21-\x7e]{32,4096}",
@@ -183,6 +197,7 @@ def get_settings():
         mongodb_uri=mongodb_uri,
         mongodb_database=database_name,
         mongodb_server_selection_timeout_ms=timeout_ms,
+        agent_offline_timeout_seconds=agent_offline_timeout_seconds,
         agent_registration_token=registration_token,
         operator_username=operator_username,
         operator_password_hash=os.getenv("OPERATOR_PASSWORD_HASH", "").strip(),

@@ -23,6 +23,24 @@ MAX_ADDRESS_ATTEMPTS = 2
 USER_AGENT = "TraceMind-AI-Monitor/1.0"
 
 
+def classify_health_status(status_code, is_reachable):
+    if status_code is not None:
+        if 200 <= status_code < 300:
+            return "healthy"
+        if 300 <= status_code < 400:
+            return "redirect"
+        if 400 <= status_code < 500:
+            return "warning"
+        if 500 <= status_code < 600:
+            return "critical"
+        return "unknown"
+    if is_reachable is False:
+        return "offline"
+    if is_reachable is None:
+        return "pending"
+    return "unknown"
+
+
 def _interleave_address_families(addresses):
     ipv4 = [address for address in addresses if address.version == 4]
     ipv6 = [address for address in addresses if address.version == 6]
@@ -88,6 +106,14 @@ class WebsiteCheckResult:
     response_time_ms: float | None
     error_code: str | None
 
+    @property
+    def is_reachable(self):
+        return self.is_online
+
+    @property
+    def health_status(self):
+        return classify_health_status(self.status_code, self.is_reachable)
+
 
 def _request_status(target, address):
     family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
@@ -140,7 +166,7 @@ def check_website(url):
             status_code = _request_status(target, address)
             elapsed_ms = round((time.perf_counter() - started_at) * 1000, 1)
             return WebsiteCheckResult(
-                is_online=status_code < 500,
+                is_online=True,
                 status_code=status_code,
                 response_time_ms=elapsed_ms,
                 error_code=None if status_code < 500 else "http_server_error",

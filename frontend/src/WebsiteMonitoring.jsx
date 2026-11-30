@@ -28,6 +28,11 @@ import {
   registerWebsite,
   getWebsiteHistory,
 } from "./services/websiteMonitoringApi.js";
+import {
+  resolveMonitoringStatus,
+  statusClass,
+  statusLabel,
+} from "./websiteMonitoringStatus.js";
 
 const EMPTY_FORM = {
   name: "",
@@ -40,18 +45,6 @@ function formatTime(value) {
   if (!value) return "—";
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? "—" : parsed.toLocaleString();
-}
-
-function statusLabel(isOnline) {
-  if (isOnline === true) return "Online";
-  if (isOnline === false) return "Offline";
-  return "Pending first check";
-}
-
-function statusClass(isOnline) {
-  if (isOnline === true) return "online";
-  if (isOnline === false) return "offline";
-  return "pending";
 }
 
 function checkErrorLabel(errorCode) {
@@ -350,7 +343,7 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
             <section className="stats monitoring-stats">
               {[
                 ["Websites", summary?.total_websites],
-                ["Online", summary?.online],
+                ["Reachable", summary?.reachable ?? summary?.online],
                 ["Offline", summary?.offline],
                 ["Avg. response", summary?.average_response_time_ms == null
                   ? null
@@ -413,11 +406,19 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
                         key={website.website_id}
                       >
                         <div className="monitor-site-info">
-                          <span
-                            className={`monitor-status ${statusClass(website.is_online)}`}
-                          >
+                          <span className={`monitor-status ${statusClass(
+                            resolveMonitoringStatus(
+                              website.health_status,
+                              website.last_status_code,
+                              website.is_reachable ?? website.is_online,
+                            ),
+                          )}`}>
                             <span />
-                            {statusLabel(website.is_online)}
+                            {statusLabel(resolveMonitoringStatus(
+                              website.health_status,
+                              website.last_status_code,
+                              website.is_reachable ?? website.is_online,
+                            ))}
                           </span>
                           <strong>{website.name}</strong>
                           <span className="monitor-url">{website.url}</span>
@@ -649,11 +650,21 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
                 {view === "details" && (
                   <div className="monitor-detail-grid">
                     <div className="monitor-detail-status">
-                      <span
-                        className={`monitor-status ${statusClass(selectedWebsite.is_online)}`}
-                      >
+                      <span className={`monitor-status ${statusClass(
+                        resolveMonitoringStatus(
+                          selectedWebsite.health_status,
+                          selectedWebsite.last_status_code,
+                          selectedWebsite.is_reachable ??
+                            selectedWebsite.is_online,
+                        ),
+                      )}`}>
                         <span />
-                        {statusLabel(selectedWebsite.is_online)}
+                        {statusLabel(resolveMonitoringStatus(
+                          selectedWebsite.health_status,
+                          selectedWebsite.last_status_code,
+                          selectedWebsite.is_reachable ??
+                            selectedWebsite.is_online,
+                        ))}
                       </span>
                       <h2>{selectedWebsite.name}</h2>
                       <a
@@ -741,11 +752,19 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
                             <tr key={check.history_id}>
                               <td>{formatTime(check.checked_at)}</td>
                               <td>
-                                <span
-                                  className={`monitor-status ${statusClass(check.is_online)}`}
-                                >
+                                <span className={`monitor-status ${statusClass(
+                                  resolveMonitoringStatus(
+                                    check.health_status,
+                                    check.status_code,
+                                    check.is_reachable ?? check.is_online,
+                                  ),
+                                )}`}>
                                   <span />
-                                  {statusLabel(check.is_online)}
+                                  {statusLabel(resolveMonitoringStatus(
+                                    check.health_status,
+                                    check.status_code,
+                                    check.is_reachable ?? check.is_online,
+                                  ))}
                                 </span>
                               </td>
                               <td>{check.status_code ?? "—"}</td>

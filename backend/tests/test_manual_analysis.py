@@ -199,6 +199,7 @@ class ManualAnalysisApiTests(unittest.TestCase):
         self.assertIn("anomaly_status", anomalies.columns)
         self.assertIn("cluster", clusters.columns)
         self.assertEqual(root_cause["root_cause"], "Database Connectivity")
+        self.assertEqual(root_cause["assessment"], "hypothesis")
 
 
 if __name__ == "__main__":

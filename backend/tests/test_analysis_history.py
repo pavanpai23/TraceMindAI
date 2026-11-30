@@ -1,13 +1,16 @@
 import copy
 import unittest
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.analysis_routes import validate_analysis_result
 from app.database import DatabaseNotConfiguredError
 from app.main import app
+from app.operator_auth import hash_operator_password, login_rate_limiter
 from app.repositories.analysis_repository import (
     create_analysis,
     delete_analysis,
@@ -92,7 +95,7 @@ class FakeCollection:
 
     def find_one(self, query, projection=None):
         for document in self.documents:
-            if all(document.get(key) == value for key, value in query.items()):
+            if self._matches(document, query):
                 return self._project(document, projection)
         return None
 
@@ -100,7 +103,7 @@ class FakeCollection:
         documents = [
             self._project(document, projection)
             for document in self.documents
-            if all(document.get(key) == value for key, value in query.items())
+            if self._matches(document, query)
         ]
         return FakeCursor(documents)
 
@@ -125,6 +128,17 @@ class FakeCollection:
             (),
             {"deleted_count": before - len(self.documents)},
         )()
+
+    @staticmethod
+    def _matches(document, query):
+        for key, expected in query.items():
+            actual = document.get(key)
+            if isinstance(expected, dict) and "$gt" in expected:
+                if actual is None or actual <= expected["$gt"]:
+                    return False
+            elif actual != expected:
+                return False
+        return True
 
     @staticmethod
     def _project(document, projection):
@@ -220,15 +234,30 @@ class AnalysisRepositoryTests(unittest.TestCase):
                 [],
             )
 
-    def test_analysis_history_validation_accepts_critical_severity(self):
+    def test_analysis_history_validation_accepts_hypothesis_metadata(self):
         result = copy.deepcopy(ANALYSIS_RESULT)
         result["anomaly_detection"][0]["severity"] = "CRITICAL"
         result["error_clustering"][0]["severity"] = "CRITICAL"
+        result["root_cause_analysis"]["assessment"] = "hypothesis"
 
         self.assertIsNone(validate_analysis_result(result))
 
+        result["root_cause_analysis"]["assessment"] = "confirmed"
+        with self.assertRaises(HTTPException):
+            validate_analysis_result(result)
+
 
 class AnalysisHistoryApiTests(unittest.TestCase):
+    OPERATOR_USERNAME = "analysis.operator"
+    OPERATOR_PASSWORD = "test-only-password-for-analysis-history"
+    ORIGIN = "http://localhost:5173"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.operator_password_hash = hash_operator_password(
+            cls.OPERATOR_PASSWORD
+        )
+
     def setUp(self):
         self.client = TestClient(app)
         self.database = FakeDatabase()
@@ -238,10 +267,77 @@ class AnalysisHistoryApiTests(unittest.TestCase):
         )
         self.database_patch.start()
         self.addCleanup(self.database_patch.stop)
+        self.operator_database_patch = patch(
+            "app.operator_repository.get_database",
+            return_value=self.database,
+        )
+        self.operator_database_patch.start()
+        self.addCleanup(self.operator_database_patch.stop)
+        self.settings = SimpleNamespace(
+            operator_username=self.OPERATOR_USERNAME,
+            operator_password_hash=self.operator_password_hash,
+            operator_session_ttl_seconds=3600,
+            operator_session_cookie_secure=False,
+            tracemind_environment="development",
+            frontend_origins=(self.ORIGIN,),
+            trusted_origins=(self.ORIGIN,),
+        )
+        self.settings_patch = patch(
+            "app.operator_auth.get_settings",
+            return_value=self.settings,
+        )
+        self.settings_patch.start()
+        self.addCleanup(self.settings_patch.stop)
+        login_rate_limiter.reset()
+        self.addCleanup(login_rate_limiter.reset)
 
-    def test_save_list_open_and_delete_analysis(self):
+    def sign_in(self):
+        response = self.client.post(
+            "/operator/login",
+            headers={"Origin": self.ORIGIN},
+            json={
+                "username": self.OPERATOR_USERNAME,
+                "password": self.OPERATOR_PASSWORD,
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["csrf_token"]
+
+    def operator_headers(self, csrf_token=None):
+        headers = {"Origin": self.ORIGIN}
+        if csrf_token:
+            headers["X-CSRF-Token"] = csrf_token
+        return headers
+
+    def test_analysis_history_requires_an_operator_session(self):
+        analysis_id = "a" * 32
+        requests = (
+            self.client.post(
+                "/analyses",
+                json={"source": "upload", "result": ANALYSIS_RESULT},
+            ),
+            self.client.get("/analyses"),
+            self.client.get(f"/analyses/{analysis_id}"),
+            self.client.delete(f"/analyses/{analysis_id}"),
+        )
+
+        self.assertEqual([response.status_code for response in requests], [401] * 4)
+
+    def test_csrf_is_required_for_analysis_history_mutations(self):
+        self.sign_in()
         response = self.client.post(
             "/analyses",
+            headers={"Origin": self.ORIGIN},
+            json={"source": "upload", "result": ANALYSIS_RESULT},
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_save_list_open_and_delete_analysis(self):
+        csrf_token = self.sign_in()
+        response = self.client.post(
+            "/analyses",
+            headers=self.operator_headers(csrf_token),
             json={"source": "upload", "result": ANALYSIS_RESULT},
         )
         self.assertEqual(response.status_code, 201)
@@ -262,19 +358,25 @@ class AnalysisHistoryApiTests(unittest.TestCase):
             saved.json()["result"]["anomaly_detection"][0]["message"],
         )
 
-        deleted = self.client.delete(f"/analyses/{analysis_id}")
+        deleted = self.client.delete(
+            f"/analyses/{analysis_id}",
+            headers=self.operator_headers(csrf_token),
+        )
         self.assertEqual(deleted.status_code, 204)
         self.assertEqual(self.client.get(f"/analyses/{analysis_id}").status_code, 404)
 
     def test_invalid_results_ids_and_unconfigured_database_are_rejected(self):
+        csrf_token = self.sign_in()
         invalid_result = self.client.post(
             "/analyses",
+            headers=self.operator_headers(csrf_token),
             json={"source": "paste", "result": {"summary": {}}},
         )
         malformed_record = copy.deepcopy(ANALYSIS_RESULT)
         malformed_record["anomaly_detection"][0]["timestamp"] = "not-a-date"
         invalid_record = self.client.post(
             "/analyses",
+            headers=self.operator_headers(csrf_token),
             json={"source": "paste", "result": malformed_record},
         )
         invalid_id = self.client.get("/analyses/not-an-id")

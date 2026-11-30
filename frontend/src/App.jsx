@@ -38,6 +38,8 @@ import "./App.css";
 import WebsiteMonitoring from "./WebsiteMonitoring";
 import AgentDashboard from "./AgentDashboard";
 import { API_BASE_URL } from "./apiConfig";
+import WorkspaceSidebar from "./WorkspaceSidebar";
+import operatorClient from "./services/apiClient.js";
 import OperatorLogin from "./OperatorLogin";
 import { useOperatorAuth } from "./operatorAuthContext";
 
@@ -109,12 +111,17 @@ function App() {
   ];
 
   useEffect(() => {
-    if (activeTab !== "Analysis History") return undefined;
+    if (
+      activeTab !== "Analysis History" ||
+      operatorAuth.status !== "authenticated"
+    ) {
+      return undefined;
+    }
 
     let active = true;
 
-    axios
-      .get(`${API}/analyses`)
+    operatorClient
+      .get("/analyses")
       .then((response) => {
         if (active) {
           if (!Array.isArray(response.data?.analyses)) {
@@ -143,7 +150,7 @@ function App() {
     return () => {
       active = false;
     };
-  }, [activeTab, historyRevision]);
+  }, [activeTab, historyRevision, operatorAuth.status]);
 
   const navigateToTab = (tab) => {
     if (tab === "Analysis History") {
@@ -160,8 +167,15 @@ function App() {
     setActiveTab("Overview");
     setPersistenceError("");
 
+    if (operatorAuth.status !== "authenticated") {
+      setPersistenceError(
+        "Analysis completed, but it was not saved. Sign in through Analysis History, then run the analysis again to save it.",
+      );
+      return;
+    }
+
     try {
-      await axios.post(`${API}/analyses`, {
+      await operatorClient.post("/analyses", {
         source,
         result: analysisResult,
       });
@@ -182,7 +196,7 @@ function App() {
     setOpeningAnalysis(analysisId);
     setHistoryError("");
     try {
-      const response = await axios.get(`${API}/analyses/${analysisId}`);
+      const response = await operatorClient.get(`/analyses/${analysisId}`);
       setResult(response.data.result);
       setPersistenceError("");
       setActiveTab("Overview");
@@ -202,7 +216,7 @@ function App() {
     setDeletingAnalysis(analysisId);
     setHistoryError("");
     try {
-      await axios.delete(`${API}/analyses/${analysisId}`);
+      await operatorClient.delete(`/analyses/${analysisId}`);
       setAnalysisHistory((items) =>
         items.filter((item) => item.analysis_id !== analysisId),
       );
@@ -416,6 +430,18 @@ function App() {
   const historyIsLoading = historyLoading || !historyLoaded;
 
   if (
+    activeTab === "Analysis History" &&
+    operatorAuth.status !== "authenticated"
+  ) {
+    return (
+      <OperatorLogin
+        activeTab={activeTab}
+        onNavigate={navigateToTab}
+      />
+    );
+  }
+
+  if (
     activeTab === "Website Monitoring" ||
     activeTab === "Agent Management" ||
     activeTab === "Agent Analysis"
@@ -449,40 +475,11 @@ function App() {
   if (activeTab === "Analysis History") {
     return (
       <div className="app">
-        <aside className="sidebar">
-          <div className="brand">
-            <div className="brand-icon">
-              <Activity size={25} />
-            </div>
-            <div>
-              <h2>
-                TraceMind<span> AI</span>
-              </h2>
-              <p>INTELLIGENT DEBUGGING</p>
-            </div>
-          </div>
-
-          <p className="menu-label">WORKSPACE</p>
-          <nav>
-            {menu.map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.name}
-                  aria-label={item.name}
-                  title={item.name}
-                  className={
-                    activeTab === item.name ? "nav-item active" : "nav-item"
-                  }
-                  onClick={() => navigateToTab(item.name)}
-                >
-                  <Icon size={19} />
-                  {item.name}
-                </button>
-              );
-            })}
-          </nav>
-
+        <WorkspaceSidebar
+          items={menu}
+          activeTab={activeTab}
+          onNavigate={navigateToTab}
+        >
           <div className="sidebar-bottom">
             <ShieldCheck size={18} />
             <div>
@@ -490,7 +487,7 @@ function App() {
               <p>{result ? "Analysis completed" : "Ready to analyse"}</p>
             </div>
           </div>
-        </aside>
+        </WorkspaceSidebar>
 
         <main className="main">
           <header className="topbar">
@@ -620,42 +617,11 @@ function App() {
   if (activeTab === "Anomalies") {
     return (
       <div className="app">
-        <aside className="sidebar">
-          <div className="brand">
-            <div className="brand-icon">
-              <Activity size={25} />
-            </div>
-            <div>
-              <h2>
-                TraceMind<span> AI</span>
-              </h2>
-              <p>INTELLIGENT DEBUGGING</p>
-            </div>
-          </div>
-
-          <p className="menu-label">WORKSPACE</p>
-
-          <nav>
-            {menu.map((item) => {
-              const Icon = item.icon;
-
-              return (
-                <button
-                  key={item.name}
-                  aria-label={item.name}
-                  title={item.name}
-                  className={
-                    activeTab === item.name ? "nav-item active" : "nav-item"
-                  }
-                  onClick={() => navigateToTab(item.name)}
-                >
-                  <Icon size={19} />
-                  {item.name}
-                </button>
-              );
-            })}
-          </nav>
-
+        <WorkspaceSidebar
+          items={menu}
+          activeTab={activeTab}
+          onNavigate={navigateToTab}
+        >
           <div className="sidebar-bottom">
             <ShieldCheck size={18} />
             <div>
@@ -663,7 +629,7 @@ function App() {
               <p>{result ? "Analysis completed" : "Ready to analyse"}</p>
             </div>
           </div>
-        </aside>
+        </WorkspaceSidebar>
 
         <main className="main">
           <header className="topbar">
@@ -822,43 +788,11 @@ function App() {
       <div className="app">
         {/* SIDEBAR */}
 
-        <aside className="sidebar">
-          <div className="brand">
-            <div className="brand-icon">
-              <Activity size={25} />
-            </div>
-
-            <div>
-              <h2>
-                TraceMind<span> AI</span>
-              </h2>
-              <p>INTELLIGENT DEBUGGING</p>
-            </div>
-          </div>
-
-          <p className="menu-label">WORKSPACE</p>
-
-          <nav>
-            {menu.map((item) => {
-              const Icon = item.icon;
-
-              return (
-                <button
-                  key={item.name}
-                  aria-label={item.name}
-                  title={item.name}
-                  className={
-                    activeTab === item.name ? "nav-item active" : "nav-item"
-                  }
-                  onClick={() => navigateToTab(item.name)}
-                >
-                  <Icon size={19} />
-                  {item.name}
-                </button>
-              );
-            })}
-          </nav>
-
+        <WorkspaceSidebar
+          items={menu}
+          activeTab={activeTab}
+          onNavigate={navigateToTab}
+        >
           <div className="sidebar-bottom">
             <ShieldCheck size={18} />
             <div>
@@ -866,7 +800,7 @@ function App() {
               <p>{result ? "Analysis completed" : "Ready to analyse"}</p>
             </div>
           </div>
-        </aside>
+        </WorkspaceSidebar>
 
         {/* MAIN CONTENT */}
 
@@ -887,12 +821,12 @@ function App() {
             <div>
               <p className="eyebrow">INTELLIGENT ROOT CAUSE INVESTIGATION</p>
 
-              <h2>Find the reason behind system failures.</h2>
+              <h2>Investigate possible causes of system failures.</h2>
 
               <p>
-                Investigate related errors, identify suspicious services and
-                understand possible causes using machine learning and AI
-                explanations.
+                Rule-based evidence matching groups related errors into
+                hypotheses. It does not confirm causation or provide a
+                probability.
               </p>
             </div>
 
@@ -924,7 +858,7 @@ function App() {
                 </div>
 
                 <div className="root-cause-main">
-                  <span className="eyebrow">LIKELY ROOT CAUSE</span>
+                  <span className="eyebrow">ROOT CAUSE HYPOTHESIS</span>
 
                   <h2>{rootCauseName}</h2>
 
@@ -937,6 +871,7 @@ function App() {
                 <div className="root-cause-status">
                   <span>Evidence Coverage</span>
                   <strong>{Number(evidenceCoverage).toFixed(1)}%</strong>
+                  <small>Coverage is not a probability or confirmation.</small>
                 </div>
               </section>
 
@@ -1134,42 +1069,11 @@ function App() {
   if (activeTab === "Error Clusters") {
     return (
       <div className="app">
-        <aside className="sidebar">
-          <div className="brand">
-            <div className="brand-icon">
-              <Activity size={25} />
-            </div>
-            <div>
-              <h2>
-                TraceMind<span> AI</span>
-              </h2>
-              <p>INTELLIGENT DEBUGGING</p>
-            </div>
-          </div>
-
-          <p className="menu-label">WORKSPACE</p>
-
-          <nav>
-            {menu.map((item) => {
-              const Icon = item.icon;
-
-              return (
-                <button
-                  key={item.name}
-                  aria-label={item.name}
-                  title={item.name}
-                  className={
-                    activeTab === item.name ? "nav-item active" : "nav-item"
-                  }
-                  onClick={() => navigateToTab(item.name)}
-                >
-                  <Icon size={19} />
-                  {item.name}
-                </button>
-              );
-            })}
-          </nav>
-
+        <WorkspaceSidebar
+          items={menu}
+          activeTab={activeTab}
+          onNavigate={navigateToTab}
+        >
           <div className="sidebar-bottom">
             <ShieldCheck size={18} />
             <div>
@@ -1177,7 +1081,7 @@ function App() {
               <p>{result ? "Analysis completed" : "Ready to analyse"}</p>
             </div>
           </div>
-        </aside>
+        </WorkspaceSidebar>
 
         <main className="main">
           <header className="topbar">
@@ -1351,40 +1255,11 @@ function App() {
   if (activeTab === "Settings") {
     return (
       <div className="app">
-        <aside className="sidebar">
-          <div className="brand">
-            <div className="brand-icon">
-              <Activity size={25} />
-            </div>
-            <div>
-              <h2>
-                TraceMind<span> AI</span>
-              </h2>
-              <p>INTELLIGENT DEBUGGING</p>
-            </div>
-          </div>
-
-          <p className="menu-label">WORKSPACE</p>
-          <nav>
-            {menu.map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.name}
-                  aria-label={item.name}
-                  title={item.name}
-                  className={
-                    activeTab === item.name ? "nav-item active" : "nav-item"
-                  }
-                  onClick={() => navigateToTab(item.name)}
-                >
-                  <Icon size={19} />
-                  {item.name}
-                </button>
-              );
-            })}
-          </nav>
-
+        <WorkspaceSidebar
+          items={menu}
+          activeTab={activeTab}
+          onNavigate={navigateToTab}
+        >
           <div className="sidebar-bottom">
             <ShieldCheck size={18} />
             <div>
@@ -1392,7 +1267,7 @@ function App() {
               <p>{result ? "Analysis completed" : "Ready to analyse"}</p>
             </div>
           </div>
-        </aside>
+        </WorkspaceSidebar>
 
         <main className="main">
           <header className="topbar">
@@ -1550,43 +1425,11 @@ function App() {
     <div className="app">
       {/* SIDEBAR */}
 
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-icon">
-            <Activity size={25} />
-          </div>
-
-          <div>
-            <h2>
-              TraceMind<span> AI</span>
-            </h2>
-            <p>INTELLIGENT DEBUGGING</p>
-          </div>
-        </div>
-
-        <p className="menu-label">WORKSPACE</p>
-
-        <nav>
-          {menu.map((item) => {
-            const Icon = item.icon;
-
-            return (
-              <button
-                key={item.name}
-                aria-label={item.name}
-                title={item.name}
-                className={
-                  activeTab === item.name ? "nav-item active" : "nav-item"
-                }
-                onClick={() => navigateToTab(item.name)}
-              >
-                <Icon size={19} />
-                {item.name}
-              </button>
-            );
-          })}
-        </nav>
-
+      <WorkspaceSidebar
+        items={menu}
+        activeTab={activeTab}
+        onNavigate={navigateToTab}
+      >
         <div className="sidebar-bottom">
           <ShieldCheck size={18} />
 
@@ -1595,7 +1438,7 @@ function App() {
             <p>{result ? "Analysis completed" : "Ready to analyse"}</p>
           </div>
         </div>
-      </aside>
+      </WorkspaceSidebar>
 
       {/* MAIN DASHBOARD */}
 
@@ -1849,7 +1692,7 @@ function App() {
             {result ? (
               <>
                 <div className="insight">
-                  <span className="insight-tag">LIKELY ROOT CAUSE</span>
+                  <span className="insight-tag">ROOT CAUSE HYPOTHESIS</span>
 
                   <h2>{rootCause?.root_cause || "Unknown"}</h2>
 

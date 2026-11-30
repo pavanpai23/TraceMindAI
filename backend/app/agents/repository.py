@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pymongo import ASCENDING, DESCENDING
 from pymongo.errors import DuplicateKeyError
 
+from ..config import get_settings
 from ..database import get_database
 
 
@@ -80,7 +81,13 @@ def _isoformat(value):
     return value.astimezone(timezone.utc).isoformat()
 
 
-def _agent_summary(agent, heartbeat, checkpoint, now=None):
+def _agent_summary(
+    agent,
+    heartbeat,
+    checkpoint,
+    now=None,
+    offline_seconds=AGENT_OFFLINE_SECONDS,
+):
     now = now or datetime.now(timezone.utc)
     last_heartbeat = heartbeat.get("last_heartbeat_at") if heartbeat else None
     if last_heartbeat is not None and last_heartbeat.tzinfo is None:
@@ -89,7 +96,7 @@ def _agent_summary(agent, heartbeat, checkpoint, now=None):
         status = "revoked"
     elif last_heartbeat is None:
         status = "pending"
-    elif now - last_heartbeat <= timedelta(seconds=AGENT_OFFLINE_SECONDS):
+    elif now - last_heartbeat <= timedelta(seconds=offline_seconds):
         status = "online"
     else:
         status = "offline"
@@ -247,7 +254,9 @@ def record_heartbeat(agent_id):
     return now
 
 
-def get_agent_status(agent_id):
+def get_agent_status(agent_id, offline_seconds=None):
+    if offline_seconds is None:
+        offline_seconds = get_settings().agent_offline_timeout_seconds
     database = get_database()
     ensure_agent_indexes(database)
     agent = database["registered_agents"].find_one(
@@ -264,10 +273,16 @@ def get_agent_status(agent_id):
         {"agent_id": agent_id},
         {"_id": 0},
     )
-    return _agent_summary(agent, heartbeat, checkpoint)
+    return _agent_summary(
+        agent,
+        heartbeat,
+        checkpoint,
+        offline_seconds=offline_seconds,
+    )
 
 
 def list_agent_statuses(limit=MAX_RETURNED_AGENTS):
+    offline_seconds = get_settings().agent_offline_timeout_seconds
     database = get_database()
     ensure_agent_indexes(database)
     agents = (
@@ -277,7 +292,7 @@ def list_agent_statuses(limit=MAX_RETURNED_AGENTS):
         .limit(limit)
     )
     return [
-        get_agent_status(agent["agent_id"])
+        get_agent_status(agent["agent_id"], offline_seconds)
         for agent in agents
     ]
 

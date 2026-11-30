@@ -1,6 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import {
-  Activity,
   AlertTriangle,
   BarChart3,
   BrainCircuit,
@@ -41,6 +40,7 @@ import {
   revokeAgent,
   startAgentAnalysis,
 } from "./services/agentApi";
+import WorkspaceSidebar from "./WorkspaceSidebar";
 import "./AgentDashboard.css";
 
 const NAV_ITEMS = [
@@ -89,33 +89,12 @@ function analysisStatusDetails(value) {
 
 function Sidebar({ activeTab, onNavigate, operator, onLogout }) {
   return (
-    <aside className="sidebar agent-sidebar">
-      <div className="brand">
-        <div className="brand-icon">
-          <Activity size={25} />
-        </div>
-        <div>
-          <h2>
-            TraceMind<span> AI</span>
-          </h2>
-          <p>INTELLIGENT DEBUGGING</p>
-        </div>
-      </div>
-      <p className="menu-label">WORKSPACE</p>
-      <nav>
-        {NAV_ITEMS.map(({ name, icon: Icon }) => (
-          <button
-            key={name}
-            aria-label={name}
-            title={name}
-            className={activeTab === name ? "nav-item active" : "nav-item"}
-            onClick={() => onNavigate(name)}
-          >
-            <Icon size={19} />
-            {name}
-          </button>
-        ))}
-      </nav>
+    <WorkspaceSidebar
+      items={NAV_ITEMS}
+      activeTab={activeTab}
+      onNavigate={onNavigate}
+      className="agent-sidebar"
+    >
       <div className="sidebar-bottom">
         <ShieldCheck size={18} />
         <div>
@@ -126,7 +105,7 @@ function Sidebar({ activeTab, onNavigate, operator, onLogout }) {
           </button>
         </div>
       </div>
-    </aside>
+    </WorkspaceSidebar>
   );
 }
 
@@ -269,7 +248,7 @@ function AgentManagement({ agents, loading, error, onRetry, onRevoke }) {
         <>
           <section className="stats agent-stats">
             {[
-              ["Online", counts.online, "online"],
+              ["Heartbeat online", counts.online, "online"],
               ["Offline", counts.offline, "offline"],
               ["Revoked", counts.revoked, "revoked"],
               ["Unknown", counts.unknown, "unknown"],
@@ -323,7 +302,7 @@ function AgentManagement({ agents, loading, error, onRetry, onRevoke }) {
                 onChange={(event) => setStatus(event.target.value)}
               >
                 <option value="all">All statuses</option>
-                <option value="online">Online</option>
+                <option value="online">Online (heartbeat)</option>
                 <option value="offline">Offline</option>
                 <option value="revoked">Revoked</option>
                 <option value="unknown">Unknown</option>
@@ -343,10 +322,10 @@ function AgentManagement({ agents, loading, error, onRetry, onRevoke }) {
                       <th>Agent</th>
                       <th>Application ID</th>
                       <th>Environment</th>
-                      <th>Status</th>
+                      <th>Heartbeat status</th>
                       <th>Last heartbeat</th>
-                      <th>Last batch received</th>
-                      <th>Collected logs</th>
+                      <th>Last successful ingestion</th>
+                      <th>Ingested log records</th>
                       <th>Registered</th>
                       <th>Details</th>
                     </tr>
@@ -405,11 +384,14 @@ function AgentManagement({ agents, loading, error, onRetry, onRevoke }) {
               </div>
             )}
             <p className="agent-footnote">
-              The backend returns at most 100 agents per request. Agent name is
-              represented by the registered service name; the API does not
-              provide a separate application display name or raw-batch
-              retrieval endpoint. This view uses the latest successful
-              ingestion timestamp as the last batch received time.
+              Online status reflects recent heartbeat connectivity, not current
+              log delivery. Last successful ingestion and counters are tracked
+              separately. The backend returns at most 100 agents per request.
+              Agent name is represented by the registered service name; the
+              API does not provide a separate application display name or
+              raw-batch retrieval endpoint. This view uses the latest
+              successful ingestion timestamp as the last successful ingestion
+              time.
             </p>
           </section>
         </>

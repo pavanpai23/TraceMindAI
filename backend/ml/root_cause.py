@@ -58,7 +58,8 @@ def analyze_root_cause_from_dataframe(df):
             "root_cause": None,
             "evidence": [],
             "affected_services": [],
-            "confidence": 0.0
+            "confidence": 0.0,
+            "assessment": "hypothesis",
         }
 
     # Step 2: Consider error records only
@@ -69,7 +70,8 @@ def analyze_root_cause_from_dataframe(df):
             "root_cause": None,
             "evidence": [],
             "affected_services": [],
-            "confidence": 0.0
+            "confidence": 0.0,
+            "assessment": "hypothesis",
         }
 
     # Step 3: Classify error messages
@@ -87,7 +89,8 @@ def analyze_root_cause_from_dataframe(df):
             "root_cause": "Unknown",
             "evidence": [],
             "affected_services": [],
-            "confidence": 0.0
+            "confidence": 0.0,
+            "assessment": "hypothesis",
         }
 
     # Step 5: Find the most frequently observed category
@@ -115,7 +118,8 @@ def analyze_root_cause_from_dataframe(df):
         "error_count": int(len(root_errors)),
         "evidence": evidence,
         "affected_services": affected_services,
-        "confidence": round(confidence, 2)
+        "confidence": round(confidence, 2),
+        "assessment": "hypothesis",
     }
 
 

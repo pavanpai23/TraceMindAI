@@ -15,6 +15,7 @@ export default function OperatorLogin({ activeTab, onNavigate }) {
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const protectedFeature = {
+    "Analysis History": "analysis history",
     "Website Monitoring": "website monitoring",
     "Agent Analysis": "agent analysis",
     "Agent Management": "agent management",

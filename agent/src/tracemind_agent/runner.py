@@ -16,6 +16,8 @@ HEARTBEAT_INTERVAL_SECONDS = 30
 def retry_delay(failed_attempts):
     if failed_attempts <= 0:
         return 0
+    if failed_attempts >= 7:
+        return MAX_RETRY_SECONDS
     return min(
         INITIAL_RETRY_SECONDS * 2 ** (failed_attempts - 1),
         MAX_RETRY_SECONDS,

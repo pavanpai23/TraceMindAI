@@ -203,8 +203,13 @@ Login attempts are rate-limited per process by client address and a
 non-reversible username key. MongoDB applies an expiry index to operator
 sessions, while every session lookup also enforces expiration directly.
 Agent-management and agent-analysis APIs accept the operator session; agent
-tokens remain scoped to their own agent. No existing analysis or monitoring
-records are changed by operator session storage.
+tokens remain scoped to their own agent. Persisted manual-analysis history and
+website-monitoring endpoints use the same operator session, with CSRF checks
+on mutations. Agent online/offline status reflects heartbeat recency; log
+ingestion is tracked independently. `AGENT_OFFLINE_TIMEOUT_SECONDS` optionally
+sets the heartbeat timeout from 30 to 3600 seconds and defaults to 90 seconds.
+No existing analysis or monitoring records are changed by operator session
+storage.
 
 ## Tests and checks
 

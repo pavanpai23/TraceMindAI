@@ -18,9 +18,6 @@ function requestFailed(error, fallback) {
         ? detail.message
         : "";
   if (status === 401 || status === 403) {
-    if (status === 401) {
-      window.dispatchEvent(new Event("operator-session-expired"));
-    }
     return new AgentApiError(
       status === 401
         ? "Your operator session is invalid or expired. Sign in again."

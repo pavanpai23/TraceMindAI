@@ -5,11 +5,9 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request
 from pydantic import BaseModel, Field
 from pymongo.errors import PyMongoError
 
-from ..config import get_settings
 from ..database import DatabaseNotConfiguredError
 from ..operator_auth import (
-    authenticate_operator_session,
-    require_secure_transport,
+    require_operator_session,
 )
 from .repository import (
     MAX_REGISTERED_WEBSITES,
@@ -42,26 +40,7 @@ class WebsiteRegistration(BaseModel):
 
 
 def _require_operator_session(request: Request):
-    try:
-        settings = get_settings()
-    except ValueError as error:
-        raise HTTPException(
-            status_code=503,
-            detail="Website monitoring is unavailable due to invalid configuration.",
-        ) from error
-
-    require_secure_transport(request, settings)
-    session = authenticate_operator_session(
-        request,
-        csrf_required=request.method not in {"GET", "HEAD", "OPTIONS"},
-    )
-    if session is None:
-        raise HTTPException(
-            status_code=401,
-            detail="A valid operator session is required.",
-            headers={"WWW-Authenticate": "Session"},
-        )
-    return session
+    return require_operator_session(request)
 
 
 def _database_call(operation, *args, **kwargs):

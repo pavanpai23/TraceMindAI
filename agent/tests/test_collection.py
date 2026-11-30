@@ -507,6 +507,7 @@ class AgentCollectionTests(unittest.TestCase):
             [retry_delay(attempt) for attempt in range(1, 8)],
             [1, 2, 4, 8, 16, 32, 60],
         )
+        self.assertEqual(retry_delay(1000000), 60)
 
 
 if __name__ == "__main__":

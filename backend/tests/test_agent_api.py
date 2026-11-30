@@ -151,6 +151,11 @@ class AgentApiTests(unittest.TestCase):
             ),
         )
         self.settings_patch.start()
+        self.repository_settings_patch = patch(
+            "app.agents.repository.get_settings",
+            return_value=SimpleNamespace(agent_offline_timeout_seconds=90),
+        )
+        self.repository_settings_patch.start()
         self.client = TestClient(app)
         self.operator_headers = {"Authorization": f"Bearer {OPERATOR_TOKEN}"}
         rate_limiter.reset()
@@ -158,6 +163,7 @@ class AgentApiTests(unittest.TestCase):
     def tearDown(self):
         self.database_patch.stop()
         self.settings_patch.stop()
+        self.repository_settings_patch.stop()
         rate_limiter.reset()
 
     def register_agent(self):
@@ -585,6 +591,35 @@ class AgentApiTests(unittest.TestCase):
             status.json()["agent"]["last_heartbeat_at"],
             stale_heartbeat.isoformat(),
         )
+
+    def test_status_uses_configured_heartbeat_timeout(self):
+        agent = self.register_agent()
+        heartbeat = datetime.now(timezone.utc) - timedelta(seconds=45)
+        self.database["agent_heartbeats"].documents[0][
+            "last_heartbeat_at"
+        ] = heartbeat
+
+        with patch(
+            "app.agents.repository.get_settings",
+            return_value=SimpleNamespace(agent_offline_timeout_seconds=30),
+        ):
+            offline = self.client.get(
+                f"/agents/{agent['agent']['agent_id']}/status",
+                headers=self.operator_headers,
+            )
+        with patch(
+            "app.agents.repository.get_settings",
+            return_value=SimpleNamespace(agent_offline_timeout_seconds=60),
+        ):
+            online = self.client.get(
+                f"/agents/{agent['agent']['agent_id']}/status",
+                headers=self.operator_headers,
+            )
+
+        self.assertEqual(offline.status_code, 200, offline.text)
+        self.assertEqual(offline.json()["agent"]["status"], "offline")
+        self.assertEqual(online.status_code, 200, online.text)
+        self.assertEqual(online.json()["agent"]["status"], "online")
 
     def test_batch_request_size_limit(self):
         response = self.client.post(

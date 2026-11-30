@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pymongo import ASCENDING, DESCENDING
 
 from ..database import get_database
+from .checks import classify_health_status
 
 
 MAX_REGISTERED_WEBSITES = 50
@@ -39,6 +40,12 @@ def _isoformat(value):
 
 
 def _serialize_website(document):
+    status_code = document.get("last_status_code")
+    is_reachable = document.get("is_reachable")
+    if status_code is not None:
+        is_reachable = True
+    if is_reachable is None:
+        is_reachable = document.get("is_online")
     return {
         "website_id": document["website_id"],
         "name": document["name"],
@@ -52,24 +59,41 @@ def _serialize_website(document):
         "created_at": _isoformat(document["created_at"]),
         "next_check_at": _isoformat(document["next_check_at"]),
         "last_checked_at": _isoformat(document.get("last_checked_at")),
-        "is_online": document.get("is_online"),
-        "last_status_code": document.get("last_status_code"),
+        "is_online": is_reachable,
+        "is_reachable": is_reachable,
+        "health_status": classify_health_status(status_code, is_reachable),
+        "last_status_code": status_code,
         "last_response_time_ms": document.get("last_response_time_ms"),
         "last_error_code": document.get("last_error_code"),
         "total_checks": document.get("total_checks", 0),
-        "successful_checks": document.get("successful_checks", 0),
+        "successful_checks": document.get(
+            "reachable_checks",
+            document.get("successful_checks", 0),
+        ),
+        "reachable_checks": document.get(
+            "reachable_checks",
+            document.get("successful_checks", 0),
+        ),
         "uptime_percentage": document.get("uptime_percentage"),
         "average_response_time_ms": document.get("average_response_time_ms"),
     }
 
 
 def _serialize_history(document):
+    status_code = document.get("status_code")
+    is_reachable = document.get("is_reachable")
+    if status_code is not None:
+        is_reachable = True
+    if is_reachable is None:
+        is_reachable = document.get("is_online")
     return {
         "history_id": document["history_id"],
         "website_id": document["website_id"],
         "checked_at": _isoformat(document["checked_at"]),
-        "is_online": document["is_online"],
-        "status_code": document["status_code"],
+        "is_online": is_reachable,
+        "is_reachable": is_reachable,
+        "health_status": classify_health_status(status_code, is_reachable),
+        "status_code": status_code,
         "response_time_ms": document["response_time_ms"],
         "error_code": document["error_code"],
     }
@@ -112,11 +136,14 @@ def create_website(name, url, environment, interval_seconds):
         "created_at": now,
         "next_check_at": now,
         "is_online": None,
+        "is_reachable": None,
+        "health_status": "pending",
         "last_status_code": None,
         "last_response_time_ms": None,
         "last_error_code": None,
         "total_checks": 0,
         "successful_checks": 0,
+        "reachable_checks": 0,
         "uptime_percentage": None,
         "average_response_time_ms": None,
         "active_incident_id": None,
@@ -145,8 +172,8 @@ def get_website(website_id):
 
 def get_monitoring_summary():
     websites = list_websites(limit=MAX_REGISTERED_WEBSITES)
-    online = sum(website["is_online"] is True for website in websites)
-    offline = sum(website["is_online"] is False for website in websites)
+    online = sum(website["is_reachable"] is True for website in websites)
+    offline = sum(website["is_reachable"] is False for website in websites)
     checked = [website for website in websites if website["total_checks"] > 0]
     response_times = [
         website["average_response_time_ms"]
@@ -161,8 +188,21 @@ def get_monitoring_summary():
     return {
         "total_websites": len(websites),
         "online": online,
+        "reachable": online,
         "offline": offline,
         "pending": len(websites) - online - offline,
+        "health_status_counts": {
+            status: sum(website["health_status"] == status for website in websites)
+            for status in (
+                "healthy",
+                "redirect",
+                "warning",
+                "critical",
+                "offline",
+                "pending",
+                "unknown",
+            )
+        },
         "average_response_time_ms": (
             round(sum(response_times) / len(response_times), 1)
             if response_times
@@ -237,10 +277,21 @@ def record_check(website_id, result):
             if website is None:
                 return False
 
-            previous_status = website.get("is_online")
+            last_checked_at = website.get("last_checked_at")
+            if last_checked_at is not None:
+                if last_checked_at.tzinfo is None:
+                    last_checked_at = last_checked_at.replace(
+                        tzinfo=timezone.utc
+                    )
+                if checked_at <= last_checked_at:
+                    checked_at = last_checked_at + timedelta(milliseconds=1)
+
+            previous_status = website.get("is_reachable")
+            if previous_status is None:
+                previous_status = website.get("is_online")
             incident_id = website.get("active_incident_id")
             alert = None
-            if not result.is_online and previous_status is not False:
+            if not result.is_reachable and previous_status is not False:
                 incident_id = uuid.uuid4().hex
                 alert = {
                     "alert_id": uuid.uuid4().hex,
@@ -252,7 +303,7 @@ def record_check(website_id, result):
                     "created_at": checked_at,
                     "incident_id": incident_id,
                 }
-            elif result.is_online and previous_status is False and incident_id:
+            elif result.is_reachable and previous_status is False and incident_id:
                 alert = {
                     "alert_id": uuid.uuid4().hex,
                     "alert_key": f"{website_id}:{incident_id}:recovery",
@@ -266,16 +317,38 @@ def record_check(website_id, result):
                 incident_id = None
 
             total_checks = website.get("total_checks", 0) + 1
-            successful_checks = website.get("successful_checks", 0) + int(
-                result.is_online
-            )
+            reachable_checks = website.get("reachable_checks")
+            if reachable_checks is None:
+                previous_history = database["monitoring_history"].find(
+                    {"website_id": website_id},
+                    {
+                        "_id": 0,
+                        "is_reachable": 1,
+                        "is_online": 1,
+                        "status_code": 1,
+                    },
+                    session=session,
+                )
+                reachable_checks = sum(
+                    item.get("is_reachable") is True
+                    or item.get("status_code") is not None
+                    or (
+                        "is_reachable" not in item
+                        and (
+                            item.get("is_online") is True
+                        )
+                    )
+                    for item in previous_history
+                )
+            reachable_checks += int(result.is_reachable)
+            successful_checks = reachable_checks
             response_time = result.response_time_ms
             previous_average = website.get("average_response_time_ms")
             successful_response_count = website.get(
                 "successful_response_count",
                 0,
             )
-            if response_time is not None and result.is_online:
+            if response_time is not None and result.is_reachable:
                 successful_response_count += 1
                 average_response = (
                     response_time
@@ -295,6 +368,8 @@ def record_check(website_id, result):
                     "website_id": website_id,
                     "checked_at": checked_at,
                     "is_online": result.is_online,
+                    "is_reachable": result.is_reachable,
+                    "health_status": result.health_status,
                     "status_code": result.status_code,
                     "response_time_ms": result.response_time_ms,
                     "error_code": result.error_code,
@@ -311,6 +386,8 @@ def record_check(website_id, result):
                 {
                     "$set": {
                         "is_online": result.is_online,
+                        "is_reachable": result.is_reachable,
+                        "health_status": result.health_status,
                         "last_status_code": result.status_code,
                         "last_response_time_ms": result.response_time_ms,
                         "last_error_code": result.error_code,
@@ -319,6 +396,7 @@ def record_check(website_id, result):
                         + timedelta(seconds=website["interval_seconds"]),
                         "total_checks": total_checks,
                         "successful_checks": successful_checks,
+                        "reachable_checks": reachable_checks,
                         "successful_response_count": successful_response_count,
                         "uptime_percentage": round(
                             successful_checks / total_checks * 100,

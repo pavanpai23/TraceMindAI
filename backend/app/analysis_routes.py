@@ -5,11 +5,12 @@ import re
 from datetime import datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 from pydantic import BaseModel
 from pymongo.errors import PyMongoError
 
 from .database import DatabaseNotConfiguredError
+from .operator_auth import require_operator_session
 from .repositories.analysis_repository import (
     create_analysis,
     delete_analysis,
@@ -194,7 +195,7 @@ def _validate_string_list(value, max_length, max_items=MAX_ANALYSIS_RECORDS):
 
 def _validate_root_cause(root_cause):
     required = {"root_cause", "evidence", "affected_services", "confidence"}
-    allowed = required | {"error_count"}
+    allowed = required | {"error_count", "assessment"}
     if (
         not required.issubset(root_cause)
         or not set(root_cause).issubset(allowed)
@@ -209,6 +210,10 @@ def _validate_root_cause(root_cause):
         or not _validate_string_list(root_cause["affected_services"], 256)
         or not _is_finite_number(root_cause["confidence"])
         or not 0 <= root_cause["confidence"] <= 1
+        or (
+            "assessment" in root_cause
+            and root_cause["assessment"] != "hypothesis"
+        )
         or (
             "error_count" in root_cause
             and (
@@ -286,26 +291,31 @@ def _run_database_operation(operation, *args, **kwargs):
 
 
 @router.post("", status_code=201)
-def save_analysis(request: AnalysisSaveRequest):
-    validate_analysis_result(request.result)
+def save_analysis(request: Request, payload: AnalysisSaveRequest):
+    require_operator_session(request)
+    validate_analysis_result(payload.result)
     return _run_database_operation(
         create_analysis,
-        request.source,
-        request.result,
+        payload.source,
+        payload.result,
     )
 
 
 @router.get("")
 def read_analysis_history(
+    request: Request,
     limit: int = Query(default=50, ge=1, le=100),
 ):
+    require_operator_session(request)
     return {"analyses": _run_database_operation(list_analyses, limit)}
 
 
 @router.get("/{analysis_id}")
 def read_analysis(
+    request: Request,
     analysis_id: str = Path(pattern=ANALYSIS_ID_PATTERN.pattern),
 ):
+    require_operator_session(request)
     analysis = _run_database_operation(get_analysis, analysis_id)
     if analysis is None:
         raise HTTPException(status_code=404, detail="Analysis was not found.")
@@ -314,8 +324,10 @@ def read_analysis(
 
 @router.delete("/{analysis_id}", status_code=204)
 def remove_analysis(
+    request: Request,
     analysis_id: str = Path(pattern=ANALYSIS_ID_PATTERN.pattern),
 ):
+    require_operator_session(request)
     deleted = _run_database_operation(delete_analysis, analysis_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Analysis was not found.")

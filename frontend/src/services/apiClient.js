@@ -23,4 +23,21 @@ client.interceptors.request.use((config) => {
   return config;
 });
 
+client.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const url = error.config?.url || "";
+    const isOperatorAuthRequest =
+      /^\/?operator\/(?:login|session|logout)(?:[/?#]|$)/.test(url);
+    if (
+      error.response?.status === 401 &&
+      !isOperatorAuthRequest &&
+      typeof window !== "undefined"
+    ) {
+      window.dispatchEvent(new Event("operator-session-expired"));
+    }
+    return Promise.reject(error);
+  },
+);
+
 export default client;

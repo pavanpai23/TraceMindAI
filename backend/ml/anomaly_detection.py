@@ -100,28 +100,9 @@ def detect_anomalies_from_dataframe(logs):
         combined_features
     )
 
-    # 8. Hybrid detection rules
-    critical_keywords = (
-        r"error|failed|failure|timeout|exception|refused|crash|unavailable|disconnected"
-    )
-
-    critical_error = (
-        df["severity"].isin({"ERROR", "CRITICAL"})
-        & df["message"].str.contains(
-            critical_keywords,
-            case=False,
-            regex=True,
-            na=False
-        )
-    )
-
-    # 9. Determine final anomaly status
+    # 8. Determine anomaly status from the fitted model prediction.
     df["anomaly_status"] = "Normal"
-
-    df.loc[
-        (predictions == -1) | critical_error,
-        "anomaly_status"
-    ] = "Anomaly"
+    df.loc[predictions == -1, "anomaly_status"] = "Anomaly"
 
     df["anomaly"] = df["anomaly_status"].map({
         "Normal": 1,
@@ -151,13 +132,13 @@ def detect_anomalies_from_dataframe(logs):
             if word in message
         ]
 
-        if severity in {"ERROR", "CRITICAL"} and matched_keywords:
-            return (
-                "Critical error detected: "
-                + ", ".join(matched_keywords)
-            )
-
         if model_prediction == -1:
+            if severity in {"ERROR", "CRITICAL"} and matched_keywords:
+                return (
+                    "Unusual error pattern detected by Isolation Forest; "
+                    "related terms: "
+                    + ", ".join(matched_keywords)
+                )
             return (
                 "Unusual log pattern detected "
                 "by Isolation Forest"

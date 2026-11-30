@@ -20,8 +20,10 @@ from app.monitoring.checks import (
 )
 from app.monitoring.repository import (
     create_website,
+    get_website,
     get_monitoring_summary,
     list_alerts,
+    list_website_history,
     record_check,
 )
 from app.monitoring.url_safety import (
@@ -75,7 +77,7 @@ class FakeCollection:
                 return self._project(document, projection)
         return None
 
-    def find(self, query, projection=None):
+    def find(self, query, projection=None, **_kwargs):
         return FakeCursor(
             [
                 self._project(document, projection)
@@ -194,8 +196,9 @@ class FakeDnsResolver:
 
 
 class FakeSocket:
-    def __init__(self, connect_error=None):
+    def __init__(self, connect_error=None, status_code=200):
         self.connect_error = connect_error
+        self.status_code = status_code
         self.connected_address = None
         self.sent_data = b""
         self.timeout = None
@@ -213,7 +216,11 @@ class FakeSocket:
         self.sent_data += data
 
     def makefile(self, _mode):
-        return io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        response = (
+            f"HTTP/1.1 {self.status_code} Mock\r\n"
+            "Content-Length: 0\r\n\r\n"
+        )
+        return io.BytesIO(response.encode("ascii"))
 
     def close(self):
         self.closed = True
@@ -347,6 +354,25 @@ class WebsiteCheckerTests(unittest.TestCase):
         self.assertIn(b"Host: example.com\r\n", connection.sent_data)
         self.assertTrue(connection.closed)
 
+    def test_http_statuses_separate_health_from_reachability(self):
+        expected_statuses = {
+            200: "healthy",
+            301: "redirect",
+            404: "warning",
+            403: "warning",
+            500: "critical",
+        }
+        for status_code, expected_health in expected_statuses.items():
+            with self.subTest(status_code=status_code):
+                result, _, _ = self._check(
+                    ["93.184.216.34"],
+                    [FakeSocket(status_code=status_code)],
+                )
+                self.assertTrue(result.is_reachable)
+                self.assertTrue(result.is_online)
+                self.assertEqual(result.status_code, status_code)
+                self.assertEqual(result.health_status, expected_health)
+
     def test_default_tls_context_verifies_names_and_loads_platform_trust(self):
         context = _create_tls_context()
 
@@ -412,7 +438,18 @@ class WebsiteCheckerTests(unittest.TestCase):
         result, _, _ = self._check(["93.184.216.34"], [timed_out_connection])
 
         self.assertFalse(result.is_online)
+        self.assertFalse(result.is_reachable)
+        self.assertEqual(result.health_status, "offline")
         self.assertEqual(result.error_code, "connection_timeout")
+
+        refused_connection = FakeSocket(ConnectionRefusedError())
+        result, _, _ = self._check(
+            ["93.184.216.34"],
+            [refused_connection],
+        )
+        self.assertFalse(result.is_reachable)
+        self.assertEqual(result.health_status, "offline")
+        self.assertEqual(result.error_code, "connection_refused")
 
         failed_tls = FakeTlsContext(ssl.SSLCertVerificationError())
         result, _, _ = self._check(
@@ -494,8 +531,8 @@ class MonitoringRepositoryTests(unittest.TestCase):
         )
         website_id = website["website_id"]
         checks = [
-            WebsiteCheckResult(False, 503, 12.0, "http_server_error"),
-            WebsiteCheckResult(False, 503, 11.0, "http_server_error"),
+            WebsiteCheckResult(False, None, 12.0, "connection_timeout"),
+            WebsiteCheckResult(False, None, 11.0, "connection_refused"),
             WebsiteCheckResult(True, 200, 8.0, None),
             WebsiteCheckResult(True, 200, 7.0, None),
         ]
@@ -511,6 +548,43 @@ class MonitoringRepositoryTests(unittest.TestCase):
         self.assertEqual(summary["online"], 1)
         self.assertEqual(summary["offline"], 0)
         self.assertEqual(summary["pending"], 0)
+
+    def test_uptime_counts_reachable_http_responses_not_only_healthy_ones(self):
+        website = create_website(
+            "Reachability test site",
+            "https://status.example.org/",
+            "staging",
+            300,
+        )
+        website_id = website["website_id"]
+        checks = [
+            WebsiteCheckResult(True, 200, 10.0, None),
+            WebsiteCheckResult(True, 301, 10.0, None),
+            WebsiteCheckResult(True, 404, 10.0, None),
+            WebsiteCheckResult(True, 403, 10.0, None),
+            WebsiteCheckResult(True, 500, 10.0, "http_server_error"),
+            WebsiteCheckResult(False, None, 10.0, "connection_timeout"),
+            WebsiteCheckResult(False, None, 10.0, "connection_refused"),
+        ]
+        for result in checks:
+            self.assertTrue(record_check(website_id, result))
+
+        updated = get_website(website_id)
+        self.assertEqual(
+            [entry["health_status"] for entry in list_website_history(website_id)],
+            [
+                "offline",
+                "offline",
+                "critical",
+                "warning",
+                "warning",
+                "redirect",
+                "healthy",
+            ],
+        )
+        self.assertEqual(updated["reachable_checks"], 5)
+        self.assertEqual(updated["uptime_percentage"], 71.43)
+        self.assertTrue(updated["is_reachable"] is False)
 
 
 class WebsiteMonitoringApiTests(unittest.TestCase):
@@ -554,12 +628,6 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
         )
         self.operator_settings_patch.start()
         self.addCleanup(self.operator_settings_patch.stop)
-        self.monitoring_settings_patch = patch(
-            "app.monitoring.routes.get_settings",
-            return_value=self.settings,
-        )
-        self.monitoring_settings_patch.start()
-        self.addCleanup(self.monitoring_settings_patch.stop)
         login_rate_limiter.reset()
         self.addCleanup(login_rate_limiter.reset)
 
@@ -613,6 +681,8 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201)
         website = response.json()["website"]
         self.assertIsNone(website["is_online"])
+        self.assertIsNone(website["is_reachable"])
+        self.assertEqual(website["health_status"], "pending")
         self.assertIsNone(website["last_status_code"])
 
         overview = self.client.get("/websites")

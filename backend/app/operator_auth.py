@@ -292,6 +292,22 @@ def authenticate_operator_session(request, csrf_required=False):
     return session
 
 
+def require_operator_session(request):
+    settings = _settings()
+    require_secure_transport(request, settings)
+    session = authenticate_operator_session(
+        request,
+        csrf_required=request.method not in {"GET", "HEAD", "OPTIONS"},
+    )
+    if session is None:
+        _http_error(
+            401,
+            "A valid operator session is required.",
+            {"WWW-Authenticate": "Session"},
+        )
+    return session
+
+
 @router.post("/login")
 def login(request: Request, credentials: OperatorLogin, response: Response):
     settings = _settings()
