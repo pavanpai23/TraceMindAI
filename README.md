@@ -1,4 +1,4 @@
-  # TraceMind AI 
+  # TraceMind AI
 
 TraceMind AI analyzes application logs with Isolation Forest anomaly detection,
 TF-IDF/DBSCAN error clustering, and rule-based root-cause explanations.
