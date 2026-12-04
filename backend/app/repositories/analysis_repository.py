@@ -50,6 +50,9 @@ def ensure_indexes(database):
         [("analysis_id", ASCENDING), ("record_index", ASCENDING)],
         unique=True,
     )
+    database["anomaly_records"].create_index(
+        [("analysis_id", ASCENDING), ("record.anomaly_status", ASCENDING)]
+    )
     database["error_clusters"].create_index(
         [("analysis_id", ASCENDING), ("record_index", ASCENDING)],
         unique=True,

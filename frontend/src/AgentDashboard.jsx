@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   BarChart3,
+  BellRing,
   BrainCircuit,
   Bug,
   ChartNoAxesCombined,
@@ -51,6 +52,7 @@ const NAV_ITEMS = [
   { name: "Root Cause", icon: BrainCircuit },
   { name: "Analysis History", icon: History },
   { name: "Website Monitoring", icon: Globe },
+  { name: "Incident Intelligence", icon: BellRing },
   { name: "Agent Management", icon: Server },
   { name: "Agent Analysis", icon: ChartNoAxesCombined },
   { name: "Settings", icon: Settings },

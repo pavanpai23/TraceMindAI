@@ -38,6 +38,9 @@ def ensure_analysis_indexes(database):
     database["agent_analyses"].create_index(
         [("status", ASCENDING), ("lease_until", ASCENDING), ("created_at", ASCENDING)]
     )
+    database["agent_analyses"].create_index(
+        [("status", ASCENDING), ("completed_at", DESCENDING)]
+    )
     database["agent_analysis_results"].create_index(
         [("analysis_id", ASCENDING)],
         unique=True,
@@ -49,6 +52,13 @@ def ensure_analysis_indexes(database):
             ("record_index", ASCENDING),
         ],
         unique=True,
+    )
+    database["agent_analysis_records"].create_index(
+        [
+            ("analysis_id", ASCENDING),
+            ("record_type", ASCENDING),
+            ("record.anomaly_status", ASCENDING),
+        ]
     )
     database["collected_log_batches"].create_index(
         [

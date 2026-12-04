@@ -22,6 +22,9 @@ def ensure_monitoring_indexes(database):
     database["monitoring_history"].create_index(
         [("website_id", ASCENDING), ("checked_at", DESCENDING)]
     )
+    database["monitoring_history"].create_index(
+        [("checked_at", DESCENDING)]
+    )
     database["monitoring_alerts"].create_index(
         [("alert_key", ASCENDING)],
         unique=True,
@@ -51,6 +54,8 @@ def _serialize_website(document):
         "name": document["name"],
         "url": document["url"],
         "environment": document["environment"],
+        "application_id": document.get("application_id"),
+        "service_name": document.get("service_name"),
         "interval_seconds": document["interval_seconds"],
         "enabled": document["enabled"],
         "authorization_confirmed_at": _isoformat(
@@ -111,7 +116,14 @@ def _serialize_alert(document):
     }
 
 
-def create_website(name, url, environment, interval_seconds):
+def create_website(
+    name,
+    url,
+    environment,
+    interval_seconds,
+    application_id=None,
+    service_name=None,
+):
     database = get_database()
     ensure_monitoring_indexes(database)
     if (
@@ -130,6 +142,8 @@ def create_website(name, url, environment, interval_seconds):
         "name": name,
         "url": url,
         "environment": environment,
+        "application_id": application_id,
+        "service_name": service_name,
         "interval_seconds": interval_seconds,
         "enabled": True,
         "authorization_confirmed_at": now,

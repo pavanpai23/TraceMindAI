@@ -24,3 +24,39 @@ export function registerWebsite(website) {
 export function deleteWebsite(websiteId) {
   return client.delete(`/websites/${websiteId}`);
 }
+
+export function getBrowserMonitoringDashboard() {
+  return client.get("/browser-monitoring/targets");
+}
+
+export function getBrowserTargetHistory(targetId, page = 1) {
+  return client.get(`/browser-monitoring/targets/${targetId}/history`, {
+    params: { page, limit: 20 },
+  });
+}
+
+export function registerBrowserTarget(target) {
+  return client.post("/browser-monitoring/targets", target);
+}
+
+export function updateBrowserTarget(targetId, target) {
+  return client.put(`/browser-monitoring/targets/${targetId}`, target);
+}
+
+export function queueBrowserCheck(targetId) {
+  return client.post(`/browser-monitoring/targets/${targetId}/checks`);
+}
+
+export function deleteBrowserTarget(targetId) {
+  return client.delete(`/browser-monitoring/targets/${targetId}`);
+}
+
+export function getBrowserResult(resultId) {
+  return client.get(`/browser-monitoring/results/${resultId}`);
+}
+
+export function getBrowserScreenshot(resultId) {
+  return client.get(`/browser-monitoring/results/${resultId}/screenshot`, {
+    responseType: "blob",
+  });
+}

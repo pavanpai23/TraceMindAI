@@ -16,6 +16,10 @@ from .config import get_frontend_origins
 from .database import close_database
 from .monitoring.routes import router as monitoring_router
 from .monitoring.worker import monitoring_worker
+from .monitoring.browser_routes import router as browser_monitoring_router
+from .monitoring.browser_worker import browser_monitoring_worker
+from .incidents.routes import router as incidents_router
+from .incidents.worker import incident_worker
 from .operator_auth import router as operator_auth_router
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -106,13 +110,20 @@ def _safe_agent_batch_validation_diagnostics(errors):
 async def lifespan(_app):
     stop_event = asyncio.Event()
     worker_task = asyncio.create_task(monitoring_worker(stop_event))
+    browser_worker_task = asyncio.create_task(browser_monitoring_worker(stop_event))
     analysis_task = asyncio.create_task(agent_analysis_worker(stop_event))
+    incident_task = asyncio.create_task(incident_worker(stop_event))
     try:
         yield
     finally:
         stop_event.set()
         try:
-            await asyncio.gather(worker_task, analysis_task)
+            await asyncio.gather(
+                worker_task,
+                browser_worker_task,
+                analysis_task,
+                incident_task,
+            )
         finally:
             close_database()
 
@@ -142,9 +153,23 @@ class RequestSizeLimitMiddleware:
                 )
             )
         )
+        is_browser_monitoring = bool(
+            path
+            and re.fullmatch(
+                r"/browser-monitoring/targets(?:/[a-f0-9]{32}(?:/checks)?)?",
+                path,
+            )
+        )
+        is_incident_management = bool(
+            path
+            and re.fullmatch(
+                r"/incidents(?:/[a-f0-9]{32}(?:/acknowledge)?)?",
+                path,
+            )
+        )
         if (
             scope["type"] != "http"
-            or scope.get("method") != "POST"
+            or scope.get("method") not in {"POST", "PUT", "PATCH"}
             or path
             not in {
                 "/analyze",
@@ -154,6 +179,8 @@ class RequestSizeLimitMiddleware:
                 "/agents/log-batches",
             }
             and not is_agent_control
+            and not is_browser_monitoring
+            and not is_incident_management
         ):
             await self.app(scope, receive, send)
             return
@@ -161,7 +188,7 @@ class RequestSizeLimitMiddleware:
         max_body_size = self.max_body_size
         if scope.get("path") == "/analyses":
             max_body_size = MAX_ANALYSIS_REQUEST_BYTES
-        elif scope.get("path") == "/websites":
+        elif path == "/websites" or is_browser_monitoring or is_incident_management:
             max_body_size = MAX_MONITORING_REQUEST_BYTES
         elif scope.get("path") == "/agents/log-batches":
             max_body_size = MAX_AGENT_BATCH_REQUEST_BYTES
@@ -223,6 +250,8 @@ app = FastAPI(
 )
 app.include_router(analysis_history_router)
 app.include_router(monitoring_router)
+app.include_router(browser_monitoring_router)
+app.include_router(incidents_router)
 app.include_router(agents_router)
 app.include_router(agent_analysis_router)
 app.include_router(operator_auth_router)
@@ -244,7 +273,9 @@ app.add_middleware(
 @app.middleware("http")
 async def prevent_sensitive_response_caching(request, call_next):
     response = await call_next(request)
-    if request.url.path.startswith(("/agents", "/operator")):
+    if request.url.path.startswith(
+        ("/agents", "/operator", "/browser-monitoring", "/incidents")
+    ):
         response.headers["Cache-Control"] = "no-store"
     return response
 

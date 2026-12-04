@@ -346,6 +346,48 @@ class OperatorAuthenticationTests(unittest.TestCase):
         response = self.client.get("/agents")
         self.assertEqual(response.status_code, 401)
 
+    def test_incident_management_uses_operator_session_and_csrf(self):
+        response = self.client.get("/incidents")
+        self.assertEqual(response.status_code, 401)
+
+        login = self.sign_in()
+        self.assertEqual(login.status_code, 200, login.text)
+        with patch(
+            "app.incidents.routes.list_incidents",
+            return_value={
+                "incidents": [],
+                "summary": {"total": 0},
+                "pagination": {"page": 1, "limit": 25, "total": 0, "pages": 0},
+            },
+        ):
+            listing = self.client.get("/incidents")
+        self.assertEqual(listing.status_code, 200, listing.text)
+        self.assertEqual(listing.headers["cache-control"], "no-store")
+
+        incident_id = "a" * 32
+        denied = self.client.post(
+            f"/incidents/{incident_id}/acknowledge",
+            headers=self.origin_headers,
+        )
+        self.assertEqual(denied.status_code, 403)
+
+        with patch(
+            "app.incidents.routes.update_incident",
+            return_value={
+                "incident_id": incident_id,
+                "status": "acknowledged",
+            },
+        ):
+            accepted = self.client.post(
+                f"/incidents/{incident_id}/acknowledge",
+                headers={
+                    **self.origin_headers,
+                    "X-CSRF-Token": login.json()["csrf_token"],
+                },
+            )
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertEqual(accepted.json()["incident"]["status"], "acknowledged")
+
     def test_login_request_body_limit_is_enforced(self):
         response = self.client.post(
             "/operator/login",

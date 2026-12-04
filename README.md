@@ -134,8 +134,176 @@ The API provides:
 
 The monitoring worker runs in the FastAPI application lifespan, separately
 from request handling. It checks only explicitly registered websites and does
-not collect application logs; the Python log collection agent is not part of
-this phase.
+not collect application logs. The incident correlator reads this check history
+alongside the registered agent's log batches.
+
+## Incident intelligence
+
+Incident Intelligence correlates persisted website and browser check failures,
+browser API request errors, registered-agent error logs, and ML anomaly records.
+For log correlation, configure the same `application_id`, `service_name`, and
+`environment` on browser targets and (optionally) website registrations; agent
+log batches already carry their registered application and service scope.
+Correlation considers the application, environment, service, sanitized URL
+host, error pattern, and a five-minute time window. Signals are deduplicated by
+their source identifiers and incidents use a unique active correlation key.
+Recovery observations are kept in the timeline and do not by themselves claim
+that unrelated symptoms are resolved.
+
+The worker checks bounded recent source data every 30 seconds. Each pass reads
+up to 500 website checks, 500 browser results, 100 recent log batches (up to 500
+matching log records), 50 completed agent analyses, and 50 saved manual
+analyses; it links at most 2,000 source events per pass. The worker scans the
+most recent 24 hours, while already-created incident and timeline history
+remains available in MongoDB. These limits prevent unbounded scans; older
+unprocessed source records are not backfilled automatically.
+
+Incident investigation reuses the repository's existing local anomaly,
+clustering, root-cause, and recommendation pipeline on at least three real,
+correlated agent log records. It does not create synthetic log records from
+browser or website events. Candidate causes are labeled **hypotheses**. The
+existing root-cause ratio is not a calibrated probability, so the incident
+interface does not display a confidence score. No Gemini integration or Gemini
+dependency exists in this repository; investigation remains local and does not
+make external AI calls.
+
+Incident list and detail APIs require the operator session. Status, assignment,
+acknowledgement, and resolution updates also require the existing trusted
+origin and CSRF checks. Resolution notes are required to mark an incident
+resolved; every operator change is appended to the bounded incident history.
+
+The authenticated dashboard provides severity/status filters, search,
+pagination, service impact, event evidence and a chronological event/change
+timeline. Incident management endpoints are:
+
+- `GET /incidents?page=1&limit=25&severity=critical&status=open&search=checkout`
+  — filtered and paginated incidents with summary counts.
+- `GET /incidents/{incident_id}` — incident details, evidence timeline, history,
+  and evidence-based investigation.
+- `POST /incidents/{incident_id}/acknowledge` — acknowledge an incident.
+- `PATCH /incidents/{incident_id}` — update `status`, `assigned_to`, or
+  `resolution_notes`; resolving requires a non-empty resolution note.
+
+Website registrations may include both `application_id` and `service_name` to
+join the same correlation scope. Existing websites without those fields remain
+supported and can correlate by URL host and time.
+
+### Browser monitoring
+
+Browser Monitoring adds independent Chromium checks; it does not change the
+existing HTTP status or uptime fields. Targets can specify a navigation timeout,
+interval, expected visible text, and expected visible CSS selector. Checks run
+in the application worker, not in the API request, with at most two browser
+sessions per backend process. Manual checks are queued and duplicate queued or
+active checks are rejected. Target registration and updates require an explicit
+confirmation that the operator owns or is authorized to monitor the website.
+Targets may also define up to 20 ordered interaction steps: CSS-selector click
+and fill, same-origin path navigation, and visible-text, visible-element, or
+current-path assertions. Arbitrary JavaScript is not accepted. Selectors and
+paths are constrained at registration and browser operations are time-bounded.
+Password inputs are not fillable. Fill values are stored with the target
+configuration; use non-sensitive test data only.
+
+The browser result records navigation outcome, final URL, title, page-load and
+overall check duration, HTTP status, JavaScript runtime errors, console errors,
+failed requests, and failed assertions. A failure screenshot is stored in the
+private MongoDB `browser_screenshots` collection and is served only through an
+operator-authenticated endpoint. Screenshots are limited to 3 MiB. Browser
+health is deterministic: failed navigation is **Offline**; JavaScript runtime
+errors, failed assertions, failed API requests, or HTTP 5xx are **Critical**;
+other failed requests and console errors are **Warning**; otherwise the result
+is **Healthy**. A newly registered target is **Pending**.
+The score is 100 (Healthy), 75 (Warning), 25 (Critical), 0 (Offline), and
+unset (Pending). Browser engine failures and browser crashes are **Critical**
+rather than misreported as target outages.
+
+For optional log correlation, configure both `application_id` and
+`service_name` on a browser target. TraceMind matches the environment and
+service and searches application log records within five minutes before and
+after a browser check, then includes the target URL and browser error evidence
+in the existing local root-cause analysis pipeline. Matching log excerpts are
+redacted and bounded. Results are labeled **hypotheses**, not confirmed causes;
+if there are too few matching logs, the result says so. No Gemini integration
+exists in this repository, and this feature does not call an external AI.
+
+Browser traffic is routed through an ephemeral local proxy. For each outbound
+HTTP/HTTPS connection it validates the hostname and every resolved address,
+rejects non-public destinations, and connects to a validated literal IP address
+(preventing a later DNS lookup from rebinding that connection). This applies to
+redirects and subresources as well as the initial page. Only standard HTTP and
+HTTPS ports are allowed, TLS verification remains enabled, and request
+credentials, cookies, headers, and query strings are not stored in monitoring
+records. The monitoring registration URL follows the existing URL restrictions
+and does not accept credentials, query strings, fragments, or non-standard
+ports. Checks use a fresh browser context with service workers and downloads
+disabled. Chromium DNS, QUIC, WebRTC, and WebTransport are disabled so page
+scripts cannot bypass the validated HTTP proxy. The proxy caps each connection
+at 8 MiB, each check at 100 requests, and active proxy connections at eight per
+backend process.
+Screenshots are stored in MongoDB with a 30-day TTL retention index. Screenshot
+access also rejects items beyond that age while MongoDB's TTL monitor completes
+deletion.
+
+Browser monitoring API (all endpoints require the operator session; mutations
+also require the existing CSRF token):
+
+- `POST /browser-monitoring/targets` — register a target.
+- `GET /browser-monitoring/targets` and
+  `GET /browser-monitoring/targets/{target_id}` — list and inspect targets.
+- `PUT /browser-monitoring/targets/{target_id}` — update target configuration.
+- `POST /browser-monitoring/targets/{target_id}/checks` — enqueue a check.
+- `GET /browser-monitoring/targets/{target_id}/history?page=1&limit=20` —
+  retrieve paginated results.
+- `GET /browser-monitoring/results/{result_id}` — retrieve result evidence.
+- `GET /browser-monitoring/results/{result_id}/screenshot` — view a private
+  failure screenshot.
+- `DELETE /browser-monitoring/targets/{target_id}` — delete the target and
+  associated history and screenshots.
+
+Install the Playwright Python package and Chromium explicitly for local use;
+the Python dependency alone does not download the browser:
+
+```powershell
+cd C:\path\to\TraceMind-AI\backend
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m playwright install chromium
+python -m unittest discover -s tests -p test_browser_monitoring_e2e.py -v
+```
+
+The local end-to-end test starts a controlled loopback website and exercises
+real Chromium navigation, interactions, JavaScript and console errors, failed
+API/HTTP requests, timeouts, redirects, and PNG screenshots. Its test fixture
+temporarily substitutes loopback-only URL/DNS checks; production browser
+monitoring continues to reject loopback and private destinations. The same test
+is skipped when Chromium is not installed.
+
+The repository has no Render service manifest or Dockerfile. For a Render
+Linux web service with **Root Directory** `backend`, use these commands:
+
+**Build Command**
+
+```bash
+python -m pip install -r requirements.txt && python -m playwright install --with-deps chromium
+```
+
+**Start Command**
+
+```bash
+python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT
+```
+
+`--with-deps` installs the Linux system libraries Chromium needs during build.
+For local Windows development, use the PowerShell commands above without
+`--with-deps`. Review the selected Render instance's memory and startup limits;
+Chromium uses substantially more resources than the socket monitor. The worker
+is bounded to two browser sessions per backend process and uses a five-minute
+check lease. Keep one backend instance for the documented two-session limit;
+for multi-instance scaling, move browser checks to a dedicated shared worker
+and queue. Screenshots are stored in MongoDB, not the Render filesystem, and
+expire after 30 days. The existing Vercel same-origin `/api` rewrite and
+production URLs need no changes.
 
 ## Operator authentication for agent management
 

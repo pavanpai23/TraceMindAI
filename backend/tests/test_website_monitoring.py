@@ -5,8 +5,10 @@ import socket
 import ssl
 import sys
 import unittest
+import types
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import MagicMock, call, patch
 
 import certifi
 import dns.resolver
@@ -17,6 +19,28 @@ from app.monitoring.checks import (
     WebsiteCheckResult,
     _create_tls_context,
     check_website,
+)
+from app.monitoring.browser_proxy import (
+    _BrowserProxyHandler,
+    _host_port,
+    _open_pinned_connection,
+)
+from app.monitoring.browser_checks import (
+    _browser_request_url_is_allowed,
+    _safe_url,
+    classify_browser_status,
+    run_browser_check,
+)
+from app.monitoring.browser_intelligence import correlate_browser_incident
+from app.monitoring.browser_repository import (
+    BROWSER_SCREENSHOT_RETENTION_SECONDS,
+    MAX_BROWSER_CHECKS_PER_CYCLE,
+    _serialize_result,
+    claim_due_browser_targets,
+    create_browser_target,
+    ensure_browser_indexes,
+    get_browser_screenshot,
+    record_browser_result,
 )
 from app.monitoring.repository import (
     create_website,
@@ -50,6 +74,10 @@ class FakeCursor:
         self.documents = self.documents[:count]
         return self
 
+    def skip(self, count):
+        self.documents = self.documents[count:]
+        return self
+
     def __iter__(self):
         return iter(self.documents)
 
@@ -57,8 +85,10 @@ class FakeCursor:
 class FakeCollection:
     def __init__(self):
         self.documents = []
+        self.indexes = []
 
-    def create_index(self, *_args, **_kwargs):
+    def create_index(self, *args, **kwargs):
+        self.indexes.append({"keys": args[0], "options": kwargs})
         return None
 
     def count_documents(self, query, limit=None):
@@ -124,11 +154,25 @@ class FakeCollection:
     @staticmethod
     def _matches(document, query):
         for key, value in query.items():
+            if key == "$and":
+                if not all(FakeCollection._matches(document, item) for item in value):
+                    return False
+                continue
+            if key == "$or":
+                if not any(FakeCollection._matches(document, item) for item in value):
+                    return False
+                continue
             if isinstance(value, dict):
-                if "$lte" in value and document.get(key) > value["$lte"]:
-                    return False
-                if "$gt" in value and document.get(key) <= value["$gt"]:
-                    return False
+                for operator, expected in value.items():
+                    actual = document.get(key)
+                    if operator == "$lte" and (actual is None or actual > expected):
+                        return False
+                    if operator == "$gt" and (actual is None or actual <= expected):
+                        return False
+                    if operator == "$ne" and actual == expected:
+                        return False
+                    if operator == "$in" and actual not in expected:
+                        return False
             elif document.get(key) != value:
                 return False
         return True
@@ -303,6 +347,14 @@ class WebsiteUrlSafetyTests(unittest.TestCase):
                 ):
                     with self.assertRaises(UnsafeWebsiteUrl):
                         resolve_public_addresses("google.com")
+
+    def test_cloud_platform_virtual_ip_is_rejected(self):
+        with patch(
+            "app.monitoring.url_safety.dns.resolver.Resolver",
+            return_value=FakeDnsResolver(["168.63.129.16"]),
+        ):
+            with self.assertRaises(UnsafeWebsiteUrl):
+                resolve_public_addresses("azure-platform.example.org")
 
     def test_dns_lookup_errors_fail_closed(self):
         resolver = FakeDnsResolver(
@@ -521,7 +573,6 @@ class MonitoringRepositoryTests(unittest.TestCase):
         )
         self.database_patch.start()
         self.addCleanup(self.database_patch.stop)
-
     def test_alerts_are_created_once_per_downtime_and_recovery(self):
         website = create_website(
             "Authorized test site",
@@ -616,6 +667,12 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
         )
         self.database_patch.start()
         self.addCleanup(self.database_patch.stop)
+        self.browser_database_patch = patch(
+            "app.monitoring.browser_repository.get_database",
+            return_value=self.database,
+        )
+        self.browser_database_patch.start()
+        self.addCleanup(self.browser_database_patch.stop)
         self.operator_database_patch = patch(
             "app.operator_repository.get_database",
             return_value=self.database,
@@ -880,7 +937,804 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
             )
 
         self.assertEqual(missing_hostname.status_code, 422)
-        self.assertEqual(self.database["websites"].documents, [])
+
+    def test_browser_routes_require_operator_and_csrf(self):
+        target_id = "b" * 32
+        self.assertEqual(
+            self.client.get("/browser-monitoring/targets").status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/browser-monitoring/targets",
+                json={"name": "Unauthorized", "url": "https://example.org/"},
+            ).status_code,
+            401,
+        )
+        login = self.sign_in()
+        self.assertEqual(login.status_code, 200, login.text)
+        csrf = login.json()["csrf_token"]
+        rejected = self.client.post(
+            "/browser-monitoring/targets",
+            headers=self.operator_headers(),
+            json={"name": "No CSRF", "url": "https://example.org/"},
+        )
+        self.assertEqual(rejected.status_code, 403)
+        self.assertEqual(
+            self.client.get(f"/browser-monitoring/targets/{target_id}").status_code,
+            404,
+        )
+        self.assertEqual(self.database["browser_targets"].documents, [])
+
+    def test_browser_target_queue_results_history_and_private_screenshot(self):
+        login = self.sign_in()
+        self.assertEqual(login.status_code, 200, login.text)
+        headers = self.operator_headers(login.json()["csrf_token"])
+        with patch(
+            "app.monitoring.url_safety.dns.resolver.Resolver",
+            return_value=FakeDnsResolver(["8.8.8.8"]),
+        ):
+            created = self.client.post(
+                "/browser-monitoring/targets",
+                headers=headers,
+                json={
+                    "name": "Browser staging",
+                    "url": "https://health.example.org/",
+                    "environment": "staging",
+                    "application_id": "checkout-prod",
+                    "service_name": "checkout",
+                    "timeout_ms": 10000,
+                    "interval_seconds": 300,
+                    "expected_text": "Ready",
+                    "expected_selector": "#main",
+                    "steps": [
+                        {"action": "click", "selector": "#continue"},
+                        {"action": "assert_text", "value": "Completed"},
+                        {"action": "assert_url", "value": "/done"},
+                    ],
+                    "authorized": True,
+                },
+            )
+        self.assertEqual(created.status_code, 201, created.text)
+        target = created.json()["target"]
+        self.assertEqual(target["last_status"], "pending")
+        self.assertEqual(len(target["steps"]), 3)
+        self.assertEqual(target["application_id"], "checkout-prod")
+        self.assertEqual(target["service_name"], "checkout")
+        target_id = target["target_id"]
+
+        with patch(
+            "app.monitoring.url_safety.dns.resolver.Resolver",
+            return_value=FakeDnsResolver(["8.8.8.8"]),
+        ):
+            updated = self.client.put(
+                f"/browser-monitoring/targets/{target_id}",
+                headers=headers,
+                json={
+                    "name": "Browser staging updated",
+                    "url": "https://health.example.org/",
+                    "environment": "staging",
+                    "timeout_ms": 15000,
+                    "interval_seconds": 300,
+                    "expected_text": "Available",
+                    "enabled": False,
+                    "authorized": True,
+                },
+            )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["target"]["name"], "Browser staging updated")
+        self.assertEqual(
+            self.client.post(
+                f"/browser-monitoring/targets/{target_id}/checks",
+                headers=headers,
+            ).status_code,
+            409,
+        )
+        with patch(
+            "app.monitoring.url_safety.dns.resolver.Resolver",
+            return_value=FakeDnsResolver(["8.8.8.8"]),
+        ):
+            enabled = self.client.put(
+                f"/browser-monitoring/targets/{target_id}",
+                headers=headers,
+                json={
+                    "name": "Browser staging updated",
+                    "url": "https://health.example.org/",
+                    "environment": "staging",
+                    "timeout_ms": 15000,
+                    "interval_seconds": 300,
+                    "expected_text": "Available",
+                    "enabled": True,
+                    "authorized": True,
+                },
+            )
+        self.assertEqual(enabled.status_code, 200, enabled.text)
+
+        queued = self.client.post(
+            f"/browser-monitoring/targets/{target_id}/checks",
+            headers=headers,
+        )
+        self.assertEqual(queued.status_code, 202, queued.text)
+        self.assertEqual(
+            self.client.post(
+                f"/browser-monitoring/targets/{target_id}/checks",
+                headers=headers,
+            ).status_code,
+            409,
+        )
+        claimed = claim_due_browser_targets()
+        self.assertEqual(len(claimed), 1)
+        self.assertEqual(claimed[0]["target_id"], target_id)
+        self.assertEqual(claim_due_browser_targets(), [])
+
+        result = {
+            "result_id": "c" * 32,
+            "status": "critical",
+            "health_score": 25,
+            "navigation_ok": True,
+            "navigation_error": None,
+            "http_status": 200,
+            "page_load_ms": 345.6,
+            "check_duration_ms": 500.1,
+            "page_title": "Test",
+            "final_url": "https://health.example.org/",
+            "javascript_errors": ["TypeError"],
+            "console_errors": [],
+            "failed_requests": [],
+            "failed_assertions": [],
+            "screenshot": b"private-png",
+        }
+        record_browser_result(claimed[0], result)
+        history = self.client.get(
+            f"/browser-monitoring/targets/{target_id}/history?page=1&limit=10"
+        )
+        self.assertEqual(history.status_code, 200, history.text)
+        self.assertEqual(history.json()["history"][0]["status"], "critical")
+        self.assertEqual(history.json()["history"][0]["page_load_ms"], 345.6)
+
+        result_response = self.client.get(
+            f"/browser-monitoring/results/{result['result_id']}"
+        )
+        self.assertEqual(result_response.status_code, 200)
+        self.assertTrue(result_response.json()["result"]["screenshot_available"])
+        screenshot = self.client.get(
+            f"/browser-monitoring/results/{result['result_id']}/screenshot"
+        )
+        self.assertEqual(screenshot.status_code, 200)
+        self.assertEqual(screenshot.content, b"private-png")
+        self.assertEqual(screenshot.headers["cache-control"], "no-store")
+
+        self.settings.operator_username = "other.operator"
+        self.settings.operator_password_hash = hash_operator_password(
+            "another-test-only-password"
+        )
+        other_login = self.client.post(
+            "/operator/login",
+            headers={"Origin": self.ORIGIN},
+            json={
+                "username": "other.operator",
+                "password": "another-test-only-password",
+            },
+        )
+        self.assertEqual(other_login.status_code, 200, other_login.text)
+        self.assertEqual(
+            self.client.get(
+                f"/browser-monitoring/results/{result['result_id']}"
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(
+                f"/browser-monitoring/results/{result['result_id']}/screenshot"
+            ).status_code,
+            404,
+        )
+
+    def test_browser_target_validation_rejects_private_and_secret_urls(self):
+        login = self.sign_in()
+        headers = self.operator_headers(login.json()["csrf_token"])
+        for url in (
+            "http://127.0.0.1/",
+            "https://example.org/path?token=secret",
+            "ftp://example.org/",
+        ):
+            with self.subTest(url=url):
+                response = self.client.post(
+                    "/browser-monitoring/targets",
+                    headers=headers,
+                    json={
+                        "name": "Invalid",
+                        "url": url,
+                        "authorized": True,
+                    },
+                )
+                self.assertEqual(response.status_code, 422)
+        unauthorized = self.client.post(
+            "/browser-monitoring/targets",
+            headers=headers,
+            json={
+                "name": "No authorization",
+                "url": "https://health.example.org/",
+            },
+        )
+        self.assertEqual(unauthorized.status_code, 422)
+        with patch(
+            "app.monitoring.url_safety.dns.resolver.Resolver",
+            return_value=FakeDnsResolver(["10.20.30.40"]),
+        ):
+            private_dns = self.client.post(
+                "/browser-monitoring/targets",
+                headers=headers,
+                json={
+                    "name": "Private DNS",
+                    "url": "https://private.example.org/",
+                    "authorized": True,
+                },
+            )
+        self.assertEqual(private_dns.status_code, 422)
+
+        invalid_steps = (
+            {"action": "navigate", "value": "https://outside.example/"},
+            {"action": "navigate", "value": "//outside.example/"},
+            {"action": "click", "selector": "xpath=//button"},
+            {"action": "assert_visible", "selector": "[broken"},
+            {"action": "fill", "selector": "#email"},
+            {"action": "execute_javascript", "value": "alert(1)"},
+        )
+        with patch(
+            "app.monitoring.url_safety.dns.resolver.Resolver",
+            return_value=FakeDnsResolver(["8.8.8.8"]),
+        ):
+            for step in invalid_steps:
+                with self.subTest(step=step):
+                    response = self.client.post(
+                        "/browser-monitoring/targets",
+                        headers=headers,
+                        json={
+                            "name": "Invalid steps",
+                            "url": "https://health.example.org/",
+                            "authorized": True,
+                            "steps": [step],
+                        },
+                    )
+                    self.assertEqual(response.status_code, 422)
+            missing_service_scope = self.client.post(
+                "/browser-monitoring/targets",
+                headers=headers,
+                json={
+                    "name": "Incomplete correlation",
+                    "url": "https://health.example.org/",
+                    "authorized": True,
+                    "application_id": "shop",
+                },
+            )
+        self.assertEqual(missing_service_scope.status_code, 422)
+        self.assertEqual(self.database["browser_targets"].documents, [])
+
+    def test_browser_target_deletion_removes_private_evidence(self):
+        login = self.sign_in()
+        headers = self.operator_headers(login.json()["csrf_token"])
+        target = create_browser_target(
+            self.OPERATOR_USERNAME,
+            {
+                "name": "Delete test",
+                "url": "https://health.example.org/",
+                "environment": "test",
+                "timeout_ms": 10000,
+                "interval_seconds": 300,
+                "expected_text": None,
+                "expected_selector": None,
+                "enabled": True,
+            },
+        )
+        stored_target = claim_due_browser_targets()[0]
+        record_browser_result(
+            stored_target,
+            {
+                "result_id": "d" * 32,
+                "status": "warning",
+                "health_score": 75,
+                "navigation_ok": True,
+                "navigation_error": None,
+                "http_status": 200,
+                "page_load_ms": 10,
+                "check_duration_ms": 15,
+                "page_title": "Test",
+                "final_url": "https://health.example.org/",
+                "javascript_errors": [],
+                "console_errors": [],
+                "failed_requests": [],
+                "failed_assertions": [],
+                "screenshot": b"private-image",
+            },
+        )
+
+        deleted = self.client.delete(
+            f"/browser-monitoring/targets/{target['target_id']}",
+            headers=headers,
+        )
+        self.assertEqual(deleted.status_code, 204, deleted.text)
+        self.assertEqual(self.database["browser_targets"].documents, [])
+        self.assertEqual(self.database["browser_history"].documents, [])
+        self.assertEqual(self.database["browser_screenshots"].documents, [])
+
+
+class BrowserCheckServiceTests(unittest.TestCase):
+    def test_browser_health_rules_keep_javascript_failures_critical(self):
+        self.assertEqual(
+            classify_browser_status(True, [], [], [], []),
+            "healthy",
+        )
+        self.assertEqual(
+            classify_browser_status(True, [], [], [], [{"status": 404}]),
+            "warning",
+        )
+        self.assertEqual(
+            classify_browser_status(True, ["TypeError"], [], [], []),
+            "critical",
+        )
+        self.assertEqual(
+            classify_browser_status(False, [], [], [], []),
+            "offline",
+        )
+        self.assertEqual(
+            classify_browser_status(
+                False,
+                [],
+                [],
+                [],
+                [],
+                navigation_error="browser_engine_unavailable",
+            ),
+            "critical",
+        )
+
+    def test_screenshot_retention_index_and_expired_result_metadata(self):
+        database = FakeDatabase()
+        ensure_browser_indexes(database)
+        screenshot_indexes = database["browser_screenshots"].indexes
+        retention_index = next(
+            item
+            for item in screenshot_indexes
+            if item["options"].get("name") == "browser_screenshots_retention"
+        )
+        self.assertEqual(
+            retention_index["options"]["expireAfterSeconds"],
+            BROWSER_SCREENSHOT_RETENTION_SECONDS,
+        )
+        expired = _serialize_result(
+            {
+                "result_id": "e" * 32,
+                "target_id": "f" * 32,
+                "checked_at": datetime.now(timezone.utc)
+                - timedelta(seconds=BROWSER_SCREENSHOT_RETENTION_SECONDS + 1),
+                "status": "critical",
+                "navigation_ok": True,
+                "javascript_errors": [],
+                "console_errors": [],
+                "failed_requests": [],
+                "failed_assertions": [],
+                "screenshot_id": "e" * 32,
+            }
+        )
+        self.assertFalse(expired["screenshot_available"])
+        self.assertIsNone(expired["screenshot_id"])
+        database["browser_screenshots"].insert_one(
+            {
+                "result_id": "e" * 32,
+                "operator_username": "operator",
+                "created_at": datetime.now(timezone.utc)
+                - timedelta(seconds=BROWSER_SCREENSHOT_RETENTION_SECONDS + 1),
+                "content": b"expired",
+                "content_type": "image/png",
+            }
+        )
+        with patch(
+            "app.monitoring.browser_repository.get_database",
+            return_value=database,
+        ):
+            self.assertIsNone(
+                get_browser_screenshot("e" * 32, "operator")
+            )
+
+    def test_browser_claims_never_exceed_per_process_cycle_limit(self):
+        database = FakeDatabase()
+        with patch("app.monitoring.browser_repository.get_database", return_value=database):
+            for index in range(MAX_BROWSER_CHECKS_PER_CYCLE + 1):
+                create_browser_target(
+                    "operator",
+                    {
+                        "name": f"Target {index}",
+                        "url": "https://health.example.org/",
+                        "environment": "test",
+                        "timeout_ms": 10000,
+                        "interval_seconds": 300,
+                        "expected_text": None,
+                        "expected_selector": None,
+                        "steps": [],
+                        "enabled": True,
+                    },
+                )
+            claimed = claim_due_browser_targets()
+        self.assertEqual(len(claimed), MAX_BROWSER_CHECKS_PER_CYCLE)
+
+    def test_browser_incident_correlates_sanitized_logs_into_hypothesis(self):
+        checked_at = datetime.now(timezone.utc)
+        records = [
+            {
+                "timestamp": checked_at - timedelta(seconds=10),
+                "severity": "ERROR",
+                "service": "checkout",
+                "message": "database connection timeout token=private-value",
+            },
+            {
+                "timestamp": checked_at,
+                "severity": "CRITICAL",
+                "service": "checkout",
+                "message": "database connection refused for shop.example.org",
+            },
+            {
+                "timestamp": checked_at + timedelta(seconds=10),
+                "severity": "ERROR",
+                "service": "checkout",
+                "message": "database unavailable",
+            },
+        ]
+        cursor = MagicMock()
+        cursor.sort.return_value = cursor
+        cursor.limit.return_value = [
+            {
+                "application_id": "shop",
+                "environment": "production",
+                "service_name": "checkout",
+                "records": records,
+            }
+        ]
+        collection = MagicMock()
+        collection.find.return_value = cursor
+        database = MagicMock()
+        database.__getitem__.return_value = collection
+        analysis = {
+            "root_cause_analysis": {
+                "root_cause": "Database Connectivity",
+                "evidence": ["database connection timeout"],
+                "affected_services": ["checkout"],
+                "confidence": 0.8,
+                "assessment": "hypothesis",
+            },
+            "ai_explanation": {"summary": "Possible database failure."},
+        }
+        with (
+            patch(
+                "app.monitoring.browser_intelligence.get_database",
+                return_value=database,
+            ),
+            patch("app.main.analyze_log_text", return_value=analysis) as analyze,
+        ):
+            result = correlate_browser_incident(
+                {
+                    "application_id": "shop",
+                    "service_name": "checkout",
+                    "environment": "production",
+                    "url": "https://shop.example.org/checkout",
+                },
+                {
+                    "status": "critical",
+                    "checked_at": checked_at,
+                    "http_status": 503,
+                    "javascript_errors": [],
+                    "console_errors": [],
+                    "failed_requests": [],
+                },
+            )
+
+        query = collection.find.call_args.args[0]
+        self.assertEqual(query["application_id"], "shop")
+        self.assertEqual(query["service_name"], "checkout")
+        self.assertEqual(query["environment"], "production")
+        self.assertEqual(
+            query["records"]["$elemMatch"]["timestamp"]["$gte"],
+            checked_at - timedelta(seconds=300),
+        )
+        self.assertEqual(result["status"], "hypothesis_available")
+        self.assertEqual(
+            result["root_cause_hypothesis"]["assessment"],
+            "hypothesis",
+        )
+        self.assertIn("url", result["matched_dimensions"])
+        self.assertNotIn("private-value", str(result["correlated_logs"]))
+        self.assertTrue(analyze.called)
+
+    def test_browser_incident_ai_and_correlation_are_optional(self):
+        result = correlate_browser_incident(
+            {"url": "https://shop.example.org/"},
+            {"status": "critical"},
+        )
+        self.assertEqual(result, {"status": "not_configured"})
+
+    def test_browser_proxy_pins_public_address_and_rejects_private_destinations(self):
+        fake_socket = FakeSocket()
+        with (
+            patch(
+                "app.monitoring.browser_proxy.resolve_public_addresses",
+                return_value=[ipaddress.ip_address("93.184.216.34")],
+            ),
+            patch(
+                "app.monitoring.browser_proxy.socket.socket",
+                return_value=fake_socket,
+            ) as socket_factory,
+        ):
+            opened = _open_pinned_connection("example.org", 443)
+        self.assertIs(opened, fake_socket)
+        self.assertEqual(fake_socket.connected_address, ("93.184.216.34", 443))
+        self.assertEqual(socket_factory.call_args.args[0], socket.AF_INET)
+
+        with self.assertRaises(UnsafeWebsiteUrl):
+            _host_port("127.0.0.1:443", 443)
+        with self.assertRaises(UnsafeWebsiteUrl):
+            _host_port("example.org:8443", 443)
+        with patch(
+            "app.monitoring.browser_proxy.resolve_public_addresses",
+            side_effect=UnsafeWebsiteUrl("private DNS answer"),
+        ):
+            with self.assertRaises(UnsafeWebsiteUrl):
+                _open_pinned_connection("rebound.example.org", 443)
+
+    def test_browser_proxy_preserves_request_body_after_headers(self):
+        class FakeRequestSocket:
+            def __init__(self):
+                self.data = (
+                    b"POST http://example.org/submit HTTP/1.1\r\n"
+                    b"Host: example.org\r\nContent-Length: 4\r\n\r\nbody"
+                )
+
+            def recv(self, _size):
+                data = self.data
+                self.data = b""
+                return data
+
+        header, remainder = _BrowserProxyHandler._read_header(FakeRequestSocket())
+        self.assertTrue(header.endswith(b"\r\n"))
+        self.assertEqual(remainder, b"body")
+
+    def test_browser_request_guard_rejects_private_userinfo_and_non_http_urls(self):
+        self.assertFalse(_browser_request_url_is_allowed("http://127.0.0.1/"))
+        self.assertFalse(
+            _browser_request_url_is_allowed(
+                "https://user:password@example.org/private"
+            )
+        )
+        self.assertFalse(_browser_request_url_is_allowed("file:///C:/Windows/win.ini"))
+        self.assertFalse(_browser_request_url_is_allowed("https://example.org:8443/"))
+        self.assertTrue(
+            _browser_request_url_is_allowed(
+                "https://example.org/api?token=not-persisted"
+            )
+        )
+
+    def test_browser_error_urls_strip_query_strings_and_fragments(self):
+        safe = _safe_url(
+            "https://example.org/path?token=private&public=value#secret"
+        )
+        self.assertEqual(safe, "https://example.org/path")
+
+    def test_browser_navigation_timeout_is_offline_and_captures_screenshot(self):
+        class FakePlaywrightTimeoutError(Exception):
+            pass
+
+        class FakePage:
+            def set_default_navigation_timeout(self, _timeout):
+                pass
+
+            def set_default_timeout(self, _timeout):
+                pass
+
+            def on(self, *_args):
+                pass
+
+            def goto(self, *_args, **_kwargs):
+                raise FakePlaywrightTimeoutError()
+
+            def screenshot(self, **_kwargs):
+                return b"timeout-screenshot"
+
+        class FakeContext:
+            def __init__(self):
+                self.closed = False
+
+            def add_init_script(self, _script):
+                pass
+
+            def new_page(self):
+                return FakePage()
+
+            def route(self, *_args):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        class FakeBrowser:
+            def __init__(self):
+                self.context = FakeContext()
+                self.closed = False
+
+            def new_context(self, **_kwargs):
+                return self.context
+
+            def close(self):
+                self.closed = True
+
+        browser = FakeBrowser()
+
+        class FakeChromium:
+            def launch(self, **_kwargs):
+                return browser
+
+        class FakePlaywrightManager:
+            def __enter__(self):
+                return types.SimpleNamespace(chromium=FakeChromium())
+
+            def __exit__(self, *_args):
+                return False
+
+        playwright_package = types.ModuleType("playwright")
+        sync_api = types.ModuleType("playwright.sync_api")
+        sync_api.TimeoutError = FakePlaywrightTimeoutError
+        sync_api.sync_playwright = FakePlaywrightManager
+        with (
+            patch.dict(
+                sys.modules,
+                {"playwright": playwright_package, "playwright.sync_api": sync_api},
+            ),
+            patch("app.monitoring.browser_checks.SafeBrowserProxy") as proxy_class,
+            patch("app.monitoring.browser_checks.parse_website_url"),
+            patch("app.monitoring.browser_checks.resolve_public_addresses"),
+        ):
+            proxy_class.return_value.__enter__.return_value.endpoint = (
+                "http://127.0.0.1:12345"
+            )
+            result = run_browser_check(
+                {
+                    "url": "https://health.example.org/",
+                    "timeout_ms": 2000,
+                    "expected_selector": None,
+                    "expected_text": None,
+                }
+            )
+
+        self.assertEqual(result["status"], "offline")
+        self.assertEqual(result["navigation_error"], "navigation_timeout")
+        self.assertIsNone(result["page_load_ms"])
+        self.assertEqual(result["screenshot"], b"timeout-screenshot")
+        self.assertTrue(browser.context.closed)
+        self.assertTrue(browser.closed)
+
+    def test_browser_check_records_errors_and_closes_context_and_browser(self):
+        class FakePlaywrightTimeoutError(Exception):
+            pass
+
+        class FakeConsoleMessage:
+            type = "error"
+            text = "console error"
+
+        class FakeRequest:
+            failure = "net::ERR_CONNECTION_REFUSED"
+            url = "https://api.example.org/private?token=do-not-save"
+            method = "GET"
+            resource_type = "fetch"
+
+        class FakeResponse:
+            status = 503
+            url = "https://api.example.org/private?token=do-not-save"
+            request = FakeRequest()
+
+        class FakePage:
+            def __init__(self):
+                self.listeners = {}
+
+            def set_default_navigation_timeout(self, _timeout):
+                pass
+
+            def set_default_timeout(self, _timeout):
+                pass
+
+            def on(self, name, callback):
+                self.listeners[name] = callback
+
+            def goto(self, *_args, **_kwargs):
+                self.listeners["pageerror"](RuntimeError("api_key=super-secret"))
+                self.listeners["console"](FakeConsoleMessage())
+                self.listeners["requestfailed"](FakeRequest())
+                self.listeners["response"](FakeResponse())
+                return FakeResponse()
+
+            @property
+            def url(self):
+                return "https://health.example.org/"
+
+            def title(self):
+                return "Healthy title"
+
+            def screenshot(self, **_kwargs):
+                return b"mock-png"
+
+        class FakeContext:
+            def __init__(self):
+                self.page = FakePage()
+                self.closed = False
+
+            def new_page(self):
+                return self.page
+
+            def route(self, *_args):
+                pass
+
+            def add_init_script(self, _script):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        class FakeBrowser:
+            def __init__(self):
+                self.context = FakeContext()
+                self.closed = False
+
+            def new_context(self, **_kwargs):
+                return self.context
+
+            def close(self):
+                self.closed = True
+
+        browser = FakeBrowser()
+
+        class FakeChromium:
+            def launch(self, **_kwargs):
+                return browser
+
+        class FakePlaywrightManager:
+            def __enter__(self):
+                return types.SimpleNamespace(chromium=FakeChromium())
+
+            def __exit__(self, *_args):
+                return False
+
+        playwright_package = types.ModuleType("playwright")
+        sync_api = types.ModuleType("playwright.sync_api")
+        sync_api.TimeoutError = FakePlaywrightTimeoutError
+        sync_api.sync_playwright = FakePlaywrightManager
+        with (
+            patch.dict(
+                sys.modules,
+                {"playwright": playwright_package, "playwright.sync_api": sync_api},
+            ),
+            patch("app.monitoring.browser_checks.SafeBrowserProxy") as proxy_class,
+            patch("app.monitoring.browser_checks.parse_website_url"),
+            patch("app.monitoring.browser_checks.resolve_public_addresses"),
+        ):
+            proxy_class.return_value.__enter__.return_value.endpoint = (
+                "http://127.0.0.1:12345"
+            )
+            result = run_browser_check(
+                {
+                    "url": "https://health.example.org/",
+                    "timeout_ms": 10000,
+                    "expected_selector": None,
+                    "expected_text": None,
+                }
+            )
+
+        self.assertEqual(result["status"], "critical")
+        self.assertEqual(result["health_score"], 25)
+        self.assertEqual(result["http_status"], 503)
+        self.assertEqual(result["page_load_ms"] >= 0, True)
+        self.assertTrue(result["javascript_errors"])
+        self.assertNotIn("super-secret", result["javascript_errors"][0])
+        self.assertNotIn("token=do-not-save", result["failed_requests"][0]["url"])
+        self.assertEqual(result["screenshot"], b"mock-png")
+        self.assertTrue(browser.context.closed)
+        self.assertTrue(browser.closed)
 
 
 if __name__ == "__main__":

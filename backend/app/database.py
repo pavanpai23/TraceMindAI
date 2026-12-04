@@ -16,6 +16,9 @@ COLLECTION_NAMES = frozenset(
         "websites",
         "monitoring_history",
         "monitoring_alerts",
+        "browser_targets",
+        "browser_history",
+        "browser_screenshots",
         "registered_agents",
         "agent_credentials",
         "agent_heartbeats",
@@ -27,6 +30,8 @@ COLLECTION_NAMES = frozenset(
         "agent_analysis_results",
         "agent_analysis_records",
         "operator_sessions",
+        "incidents",
+        "incident_events",
     }
 )
 

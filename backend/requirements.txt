@@ -10,3 +10,4 @@ pymongo
 dnspython
 python-dotenv
 certifi
+playwright>=1.48,<2

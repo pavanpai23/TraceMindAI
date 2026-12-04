@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["website monitoring"])
 WEBSITE_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
 ENVIRONMENT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,49}$")
+APPLICATION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+SERVICE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 class WebsiteRegistration(BaseModel):
@@ -37,6 +39,18 @@ class WebsiteRegistration(BaseModel):
     url: str = Field(min_length=1, max_length=2048)
     environment: str = Field(min_length=1, max_length=50)
     interval_seconds: int = Field(default=300, ge=60, le=86400)
+    application_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        pattern=APPLICATION_ID_PATTERN.pattern,
+    )
+    service_name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        pattern=SERVICE_NAME_PATTERN.pattern,
+    )
 
 
 def _require_operator_session(request: Request):
@@ -75,6 +89,11 @@ def register_website(
             status_code=422,
             detail="Enter a valid website name and environment.",
         )
+    if bool(registration.application_id) != bool(registration.service_name):
+        raise HTTPException(
+            status_code=422,
+            detail="Application ID and service name must be configured together.",
+        )
 
     try:
         safe_url = validate_public_website_url(registration.url.strip())
@@ -92,6 +111,8 @@ def register_website(
         safe_url,
         environment,
         registration.interval_seconds,
+        registration.application_id,
+        registration.service_name,
     )
     return {"website": website}
 

@@ -27,6 +27,9 @@ BLOCKED_HOSTNAMES = {
     "example",
     "home.arpa",
 }
+BLOCKED_METADATA_ADDRESSES = {
+    ipaddress.ip_address("168.63.129.16"),
+}
 
 
 class UnsafeWebsiteUrl(ValueError):
@@ -53,7 +56,8 @@ class WebsiteTarget:
 
 def _is_public_address(address):
     return (
-        address.is_global
+        address not in BLOCKED_METADATA_ADDRESSES
+        and address.is_global
         and not address.is_private
         and not address.is_loopback
         and not address.is_link_local

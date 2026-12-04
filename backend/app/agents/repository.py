@@ -60,6 +60,9 @@ def ensure_agent_indexes(database):
     database["collected_log_batches"].create_index(
         [("agent_id", ASCENDING), ("received_at", DESCENDING)]
     )
+    database["collected_log_batches"].create_index(
+        [("received_at", DESCENDING)]
+    )
     database["ingestion_checkpoints"].create_index(
         [("agent_id", ASCENDING)],
         unique=True,

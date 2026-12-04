@@ -1,9 +1,10 @@
-import { useRef, useState, useEffect } from "react";
+import { lazy, Suspense, useRef, useState, useEffect } from "react";
 import axios from "axios";
 
 import {
   Activity,
   AlertTriangle,
+  BellRing,
   BrainCircuit,
   Bug,
   FileSearch,
@@ -20,23 +21,7 @@ import {
   ChartNoAxesCombined,
 } from "lucide-react";
 
-import {
-  PieChart,
-  Pie,
-  Cell,
-  Tooltip,
-  ResponsiveContainer,
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Legend,
-} from "recharts";
-
 import "./App.css";
-import WebsiteMonitoring from "./WebsiteMonitoring";
-import AgentDashboard from "./AgentDashboard";
 import { API_BASE_URL } from "./apiConfig";
 import WorkspaceSidebar from "./WorkspaceSidebar";
 import operatorClient from "./services/apiClient.js";
@@ -44,13 +29,10 @@ import OperatorLogin from "./OperatorLogin";
 import { useOperatorAuth } from "./operatorAuthContext";
 
 const API = API_BASE_URL;
-
-const CHART_COLORS = {
-  INFO: "#42b8ff",
-  ERROR: "#ff657a",
-  CRITICAL: "#d93a52",
-  WARNING: "#f5b942",
-};
+const WebsiteMonitoring = lazy(() => import("./WebsiteMonitoring.jsx"));
+const AgentDashboard = lazy(() => import("./AgentDashboard.jsx"));
+const IncidentDashboard = lazy(() => import("./IncidentDashboard.jsx"));
+const AnalysisCharts = lazy(() => import("./AnalysisCharts.jsx"));
 
 function App() {
   const operatorAuth = useOperatorAuth();
@@ -105,6 +87,7 @@ function App() {
     { name: "Root Cause", icon: BrainCircuit },
     { name: "Analysis History", icon: History },
     { name: "Website Monitoring", icon: Globe },
+    { name: "Incident Intelligence", icon: BellRing },
     { name: "Agent Management", icon: Server },
     { name: "Agent Analysis", icon: ChartNoAxesCombined },
     { name: "Settings", icon: Settings },
@@ -443,6 +426,7 @@ function App() {
 
   if (
     activeTab === "Website Monitoring" ||
+    activeTab === "Incident Intelligence" ||
     activeTab === "Agent Management" ||
     activeTab === "Agent Analysis"
   ) {
@@ -456,19 +440,35 @@ function App() {
     }
     if (activeTab === "Website Monitoring") {
       return (
-        <WebsiteMonitoring
-          activeTab={activeTab}
-          onNavigate={navigateToTab}
-        />
+        <Suspense fallback={<div className="page-loading" role="status">Loading monitoring workspace…</div>}>
+          <WebsiteMonitoring
+            activeTab={activeTab}
+            onNavigate={navigateToTab}
+          />
+        </Suspense>
+      );
+    }
+    if (activeTab === "Incident Intelligence") {
+      return (
+        <Suspense fallback={<div className="page-loading" role="status">Loading incident intelligence…</div>}>
+          <IncidentDashboard
+            activeTab={activeTab}
+            onNavigate={navigateToTab}
+            operator={operatorAuth.operator}
+            onLogout={operatorAuth.logout}
+          />
+        </Suspense>
       );
     }
     return (
-      <AgentDashboard
-        activeTab={activeTab}
-        onNavigate={navigateToTab}
-        operator={operatorAuth.operator}
-        onLogout={operatorAuth.logout}
-      />
+      <Suspense fallback={<div className="page-loading" role="status">Loading agent workspace…</div>}>
+        <AgentDashboard
+          activeTab={activeTab}
+          onNavigate={navigateToTab}
+          operator={operatorAuth.operator}
+          onLogout={operatorAuth.logout}
+        />
+      </Suspense>
     );
   }
 
@@ -1503,99 +1503,18 @@ function App() {
         {/* ANALYTICS CHARTS */}
 
         {result && (
-          <section className="content-grid analytics-grid">
-            {/* SEVERITY PIE CHART */}
-
-            <div className="panel">
-              <div className="panel-heading">
-                <div>
-                  <h3>Log Severity Distribution</h3>
-                  <p>Breakdown of processed log records</p>
-                </div>
+          <Suspense
+            fallback={
+              <div className="page-loading" role="status">
+                Loading analysis charts…
               </div>
-
-              <div className="chart-container">
-                {severityData.length > 0 ? (
-                  <ResponsiveContainer width="100%" height={280}>
-                    <PieChart>
-                      <Pie
-                        data={severityData}
-                        dataKey="value"
-                        nameKey="name"
-                        cx="50%"
-                        cy="50%"
-                        outerRadius={95}
-                        innerRadius={55}
-                        paddingAngle={4}
-                        label
-                      >
-                        {severityData.map((entry) => (
-                          <Cell
-                            key={entry.name}
-                            fill={CHART_COLORS[entry.name] || "#9b8cff"}
-                          />
-                        ))}
-                      </Pie>
-
-                      <Tooltip
-                        contentStyle={{
-                          background: "#172234",
-                          border: "1px solid #34445d",
-                          borderRadius: "8px",
-                          color: "#ffffff",
-                        }}
-                      />
-
-                      <Legend />
-                    </PieChart>
-                  </ResponsiveContainer>
-                ) : (
-                  <div className="empty-state">No severity data available.</div>
-                )}
-              </div>
-            </div>
-
-            {/* ANOMALY BAR CHART */}
-
-            <div className="panel">
-              <div className="panel-heading">
-                <div>
-                  <h3>Anomaly Distribution</h3>
-                  <p>Isolation Forest predictions</p>
-                </div>
-              </div>
-
-              <div className="chart-container">
-                <ResponsiveContainer width="100%" height={280}>
-                  <BarChart data={anomalyData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#29384d" />
-
-                    <XAxis dataKey="name" stroke="#9aabc0" />
-
-                    <YAxis stroke="#9aabc0" allowDecimals={false} />
-
-                    <Tooltip
-                      contentStyle={{
-                        background: "#172234",
-                        border: "1px solid #34445d",
-                        borderRadius: "8px",
-                        color: "#ffffff",
-                      }}
-                    />
-
-                    <Legend />
-
-                    <Bar
-                      dataKey="count"
-                      name="Log Records"
-                      fill="#42b8ff"
-                      radius={[7, 7, 0, 0]}
-                    />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </div>
-          </section>
+            }
+          >
+            <AnalysisCharts
+              severityData={severityData}
+              anomalyData={anomalyData}
+            />
+          </Suspense>
         )}
 
         {/* UPLOAD AND ROOT CAUSE */}

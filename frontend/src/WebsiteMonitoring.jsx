@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -33,11 +33,14 @@ import {
   statusClass,
   statusLabel,
 } from "./websiteMonitoringStatus.js";
+const BrowserMonitoring = lazy(() => import("./BrowserMonitoring.jsx"));
 
 const EMPTY_FORM = {
   name: "",
   url: "",
   environment: "production",
+  application_id: "",
+  service_name: "",
   interval_seconds: "300",
 };
 
@@ -194,12 +197,28 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
 
   const submitWebsite = async (event) => {
     event.preventDefault();
+    const applicationId = form.application_id.trim();
+    const serviceName = form.service_name.trim();
+    if (Boolean(applicationId) !== Boolean(serviceName)) {
+      setDashboardError(
+        "Enter both an application ID and a service name to correlate incidents.",
+      );
+      return;
+    }
     setSaving(true);
     setDashboardError("");
     try {
       await registerWebsite({
-        ...form,
+        name: form.name,
+        url: form.url,
+        environment: form.environment,
         interval_seconds: Number(form.interval_seconds),
+        ...(applicationId
+          ? {
+              application_id: applicationId,
+              service_name: serviceName,
+            }
+          : {}),
       });
       setForm(EMPTY_FORM);
       refreshDashboard();
@@ -238,6 +257,7 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
     { name: "Root Cause", icon: BrainCircuit },
     { name: "Analysis History", icon: History },
     { name: "Website Monitoring", icon: Globe },
+    { name: "Incident Intelligence", icon: BellRing },
     { name: "Agent Management", icon: Server },
     { name: "Agent Analysis", icon: ChartNoAxesCombined },
     { name: "Settings", icon: Settings },
@@ -569,6 +589,26 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
                   />
                 </label>
                 <label>
+                  Application ID (optional)
+                  <input
+                    maxLength={64}
+                    value={form.application_id}
+                    onChange={(event) =>
+                      setForm({ ...form, application_id: event.target.value })
+                    }
+                  />
+                </label>
+                <label>
+                  Service name (required with application ID)
+                  <input
+                    maxLength={128}
+                    value={form.service_name}
+                    onChange={(event) =>
+                      setForm({ ...form, service_name: event.target.value })
+                    }
+                  />
+                </label>
+                <label>
                   Check interval
                   <select
                     value={form.interval_seconds}
@@ -608,6 +648,15 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
                 redirects, and reject private or non-public DNS results.
               </p>
             </section>
+            <Suspense
+              fallback={
+                <div className="page-loading" role="status">
+                  Loading browser monitoring…
+                </div>
+              }
+            >
+              <BrowserMonitoring />
+            </Suspense>
           </>
         ) : (
           <section className="panel monitor-detail-panel">
@@ -685,6 +734,15 @@ function WebsiteMonitoring({ activeTab, onNavigate }) {
                         <dt>Check interval</dt>
                         <dd>{selectedWebsite.interval_seconds} seconds</dd>
                       </div>
+                      {selectedWebsite.application_id && (
+                        <div>
+                          <dt>Application / service</dt>
+                          <dd>
+                            {selectedWebsite.application_id} /{" "}
+                            {selectedWebsite.service_name}
+                          </dd>
+                        </div>
+                      )}
                       <div>
                         <dt>Last HTTP status</dt>
                         <dd>{selectedWebsite.last_status_code ?? "—"}</dd>

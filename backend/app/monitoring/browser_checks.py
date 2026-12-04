@@ -1,0 +1,408 @@
+import logging
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+from .browser_proxy import SafeBrowserProxy
+from .url_safety import UnsafeWebsiteUrl, parse_website_url, resolve_public_addresses
+from ..agents.redaction import redact_log_line
+
+
+logger = logging.getLogger(__name__)
+MAX_RECORDED_ERRORS = 100
+MAX_SCREENSHOT_BYTES = 3 * 1024 * 1024
+MAX_BROWSER_REQUESTS = 100
+MAX_TEXT_LENGTH = 1000
+ABORTED_REQUEST = re.compile(
+    r"(?i)(aborted|cancelled|canceled|frame was detached|target closed)"
+)
+HEALTH_SCORES = {
+    "healthy": 100,
+    "warning": 75,
+    "critical": 25,
+    "offline": 0,
+    "pending": None,
+}
+
+
+def _safe_url(value):
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname or ""
+        if parsed.username is not None or parsed.password is not None:
+            hostname = "[redacted]"
+        return urlunsplit((parsed.scheme, hostname, parsed.path[:500], "", ""))
+    except (TypeError, ValueError):
+        return "[invalid URL]"
+
+
+def _safe_message(value):
+    return redact_log_line(str(value))[:MAX_TEXT_LENGTH]
+
+
+def _browser_request_url_is_allowed(value):
+    try:
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return False
+        authority = parsed.hostname
+        if ":" in authority:
+            authority = f"[{authority}]"
+        if parsed.port is not None:
+            authority += f":{parsed.port}"
+        parse_website_url(f"{parsed.scheme}://{authority}/")
+    except (UnsafeWebsiteUrl, ValueError):
+        return False
+    return True
+
+
+def classify_browser_status(
+    navigation_ok,
+    runtime_errors,
+    failed_assertions,
+    failed_requests,
+    console_errors,
+    navigation_error=None,
+):
+    if navigation_error in {
+        "browser_check_failed",
+        "browser_crashed",
+        "browser_engine_unavailable",
+        "unsafe_target",
+    }:
+        return "critical"
+    if not navigation_ok:
+        return "offline"
+    if runtime_errors or failed_assertions or any(
+        item.get("is_api") or item.get("status", 0) >= 500
+        for item in failed_requests
+    ):
+        return "critical"
+    if failed_requests or console_errors:
+        return "warning"
+    return "healthy"
+
+
+def _run_configured_steps(page, target, failed_assertions, timeout_ms):
+    for step in target.get("steps", []):
+        action = step["action"]
+        selector = step.get("selector")
+        value = step.get("value")
+        try:
+            if action == "navigate":
+                response = page.goto(
+                    urljoin(target["url"], value),
+                    wait_until="domcontentloaded",
+                    timeout=timeout_ms,
+                )
+                if response is None:
+                    failed_assertions.append(
+                        {"kind": "navigation_step_failed", "value": value}
+                    )
+            elif action == "click":
+                page.locator(f"css={selector}").first.click(timeout=timeout_ms)
+            elif action == "fill":
+                locator = page.locator(f"css={selector}").first
+                field_type = locator.get_attribute("type", timeout=timeout_ms)
+                if (field_type or "").lower() == "password":
+                    failed_assertions.append(
+                        {
+                            "kind": "password_fields_not_supported",
+                            "selector": selector,
+                        }
+                    )
+                    continue
+                locator.fill(value, timeout=timeout_ms)
+            elif action == "assert_visible":
+                page.locator(f"css={selector}").first.wait_for(
+                    state="visible",
+                    timeout=timeout_ms,
+                )
+            elif action == "assert_text":
+                page.get_by_text(value, exact=False).first.wait_for(
+                    state="visible",
+                    timeout=timeout_ms,
+                )
+            elif action == "assert_url":
+                if urlsplit(page.url).path != value:
+                    failed_assertions.append(
+                        {"kind": "url_not_matched", "value": value}
+                    )
+        except Exception as error:
+            logger.info(
+                "Browser interaction step failed (%s).",
+                type(error).__name__,
+            )
+            failed_assertions.append(
+                {
+                    "kind": f"{action}_failed",
+                    "selector": selector,
+                    "value": value if action != "fill" else None,
+                }
+            )
+
+
+def run_browser_check(target):
+    started = time.perf_counter()
+    checked_at = datetime.now(timezone.utc)
+    result_id = uuid.uuid4().hex
+    page_errors = []
+    console_errors = []
+    failed_requests = []
+    failed_assertions = []
+    screenshot = None
+    response_status = None
+    page_title = None
+    final_url = None
+    navigation_ok = False
+    navigation_error = None
+    page_load_ms = None
+
+    try:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+        from playwright.sync_api import sync_playwright
+
+        parsed_target = parse_website_url(target["url"])
+        resolve_public_addresses(parsed_target.hostname)
+        with SafeBrowserProxy() as proxy:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(
+                    headless=True,
+                    chromium_sandbox=True,
+                    proxy={"server": proxy.endpoint, "bypass": ""},
+                    args=[
+                        "--proxy-bypass-list=<-loopback>",
+                        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                        "--disable-quic",
+                        "--disable-background-networking",
+                    ],
+                )
+                try:
+                    context = browser.new_context(
+                        ignore_https_errors=False,
+                        viewport={"width": 1280, "height": 720},
+                        accept_downloads=False,
+                        service_workers="block",
+                    )
+                    try:
+                        context.add_init_script(
+                            "for (const name of ['RTCPeerConnection', "
+                            "'webkitRTCPeerConnection', 'WebTransport']) { "
+                            "Object.defineProperty(globalThis, name, {"
+                            "value: undefined, configurable: false, writable: false"
+                            "}); }"
+                        )
+                        page = context.new_page()
+                        page.set_default_navigation_timeout(target["timeout_ms"])
+                        page.set_default_timeout(target["timeout_ms"])
+                        request_count = 0
+
+                        def guard_request(route):
+                            nonlocal request_count
+                            request_count += 1
+                            if request_count > MAX_BROWSER_REQUESTS:
+                                route.abort()
+                                return
+                            if not _browser_request_url_is_allowed(
+                                route.request.url
+                            ):
+                                route.abort()
+                                return
+                            route.continue_()
+
+                        context.route("**/*", guard_request)
+
+                        def on_page_error(error):
+                            if len(page_errors) < MAX_RECORDED_ERRORS:
+                                page_errors.append(_safe_message(error))
+
+                        def on_console(message):
+                            if (
+                                message.type == "error"
+                                and len(console_errors) < MAX_RECORDED_ERRORS
+                            ):
+                                console_errors.append(_safe_message(message.text))
+
+                        def on_request_failed(request):
+                            failure = request.failure or ""
+                            if ABORTED_REQUEST.search(failure):
+                                return
+                            if len(failed_requests) < MAX_RECORDED_ERRORS:
+                                failed_requests.append(
+                                    {
+                                        "url": _safe_url(request.url),
+                                        "method": request.method,
+                                        "resource_type": request.resource_type,
+                                        "status": None,
+                                        "failure_reason": _safe_message(failure or "request_failed"),
+                                        "is_api": request.resource_type
+                                        in {"fetch", "xhr"},
+                                    }
+                                )
+
+                        def on_response(response):
+                            if response.status < 400 or len(failed_requests) >= MAX_RECORDED_ERRORS:
+                                return
+                            request = response.request
+                            failed_requests.append(
+                                {
+                                    "url": _safe_url(response.url),
+                                    "method": request.method,
+                                    "resource_type": request.resource_type,
+                                    "status": response.status,
+                                    "failure_reason": f"http_{response.status}",
+                                    "is_api": request.resource_type in {"fetch", "xhr"},
+                                }
+                            )
+
+                        page.on("pageerror", on_page_error)
+                        page.on("console", on_console)
+                        page.on("requestfailed", on_request_failed)
+                        page.on("response", on_response)
+                        navigation_started = time.perf_counter()
+                        try:
+                            response = page.goto(
+                                target["url"],
+                                wait_until="domcontentloaded",
+                                timeout=target["timeout_ms"],
+                            )
+                            response_status = response.status if response else None
+                            navigation_ok = response is not None
+                            if navigation_ok:
+                                page_load_ms = round(
+                                    (time.perf_counter() - navigation_started) * 1000,
+                                    1,
+                                )
+                        except PlaywrightTimeoutError:
+                            navigation_error = "navigation_timeout"
+                        except Exception as error:
+                            logger.info(
+                                "Browser navigation failed (%s).",
+                                type(error).__name__,
+                            )
+                            error_message = str(error).lower()
+                            navigation_error = (
+                                "browser_crashed"
+                                if "crash" in error_message
+                                or "target closed" in error_message
+                                else "navigation_failed"
+                            )
+
+                        if navigation_ok:
+                            final_url = _safe_url(page.url)
+                            try:
+                                page_title = _safe_message(page.title())
+                            except Exception as error:
+                                logger.info(
+                                    "Browser title lookup failed (%s).",
+                                    type(error).__name__,
+                                )
+                                page_title = None
+                            if target.get("expected_selector"):
+                                try:
+                                    page.locator(target["expected_selector"]).first.wait_for(
+                                        state="visible",
+                                        timeout=min(target["timeout_ms"], 5000),
+                                    )
+                                except Exception:
+                                    failed_assertions.append(
+                                        {
+                                            "kind": "selector_not_visible",
+                                            "value": target["expected_selector"],
+                                        }
+                                    )
+                            if target.get("expected_text"):
+                                try:
+                                    page.get_by_text(
+                                        target["expected_text"],
+                                        exact=False,
+                                    ).first.wait_for(
+                                        state="visible",
+                                        timeout=min(target["timeout_ms"], 5000),
+                                    )
+                                except Exception:
+                                    failed_assertions.append(
+                                        {
+                                            "kind": "expected_text_not_visible",
+                                            "value": target["expected_text"],
+                                        }
+                                    )
+                            _run_configured_steps(
+                                page,
+                                target,
+                                failed_assertions,
+                                min(target["timeout_ms"], 5000),
+                            )
+                            final_url = _safe_url(page.url)
+                        if (
+                            navigation_error
+                            or failed_requests
+                            or page_errors
+                            or console_errors
+                            or failed_assertions
+                            or (response_status is not None and response_status >= 400)
+                        ):
+                            try:
+                                screenshot = page.screenshot(
+                                    type="png",
+                                    full_page=False,
+                                    timeout=5000,
+                                )
+                                if len(screenshot) > MAX_SCREENSHOT_BYTES:
+                                    screenshot = None
+                            except Exception as error:
+                                logger.info(
+                                    "Browser screenshot capture failed (%s).",
+                                    type(error).__name__,
+                                )
+                                screenshot = None
+                    finally:
+                        context.close()
+                finally:
+                    browser.close()
+    except UnsafeWebsiteUrl:
+        navigation_error = "unsafe_target"
+    except Exception as error:
+        logger.info("Browser check could not start (%s).", type(error).__name__)
+        error_message = str(error).lower()
+        if "crash" in error_message or "target closed" in error_message:
+            navigation_error = "browser_crashed"
+        elif isinstance(error, ImportError) or type(error).__name__ == "Error":
+            navigation_error = "browser_engine_unavailable"
+        else:
+            navigation_error = "browser_check_failed"
+
+    duration_ms = round((time.perf_counter() - started) * 1000, 1)
+    status = classify_browser_status(
+        navigation_ok,
+        page_errors,
+        failed_assertions,
+        failed_requests,
+        console_errors,
+        navigation_error,
+    )
+    return {
+        "result_id": result_id,
+        "checked_at": checked_at,
+        "status": status,
+        "health_score": HEALTH_SCORES[status],
+        "navigation_ok": navigation_ok,
+        "navigation_error": navigation_error,
+        "http_status": response_status,
+        "page_load_ms": page_load_ms,
+        "check_duration_ms": duration_ms,
+        "page_title": page_title,
+        "final_url": final_url,
+        "javascript_errors": page_errors,
+        "console_errors": console_errors,
+        "failed_requests": failed_requests,
+        "failed_assertions": failed_assertions,
+        "screenshot": screenshot,
+    }
