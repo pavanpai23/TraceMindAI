@@ -15,6 +15,7 @@ from .analysis_routes import router as analysis_history_router
 from .config import get_frontend_origins
 from .database import close_database
 from .monitoring.routes import router as monitoring_router
+from .monitoring.browser_checks import log_browser_runtime_diagnostic
 from .monitoring.worker import monitoring_worker
 from .monitoring.browser_routes import router as browser_monitoring_router
 from .monitoring.browser_worker import browser_monitoring_worker
@@ -108,6 +109,7 @@ def _safe_agent_batch_validation_diagnostics(errors):
 
 @asynccontextmanager
 async def lifespan(_app):
+    log_browser_runtime_diagnostic()
     stop_event = asyncio.Event()
     worker_task = asyncio.create_task(monitoring_worker(stop_event))
     browser_worker_task = asyncio.create_task(browser_monitoring_worker(stop_event))

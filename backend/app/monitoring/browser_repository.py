@@ -111,6 +111,7 @@ def _serialize_result(document):
         "health_score": document.get("health_score"),
         "navigation_ok": document["navigation_ok"],
         "navigation_error": document.get("navigation_error"),
+        "navigation_error_detail": document.get("navigation_error_detail"),
         "http_status": document.get("http_status"),
         "page_load_ms": document.get("page_load_ms"),
         "check_duration_ms": document.get("check_duration_ms"),

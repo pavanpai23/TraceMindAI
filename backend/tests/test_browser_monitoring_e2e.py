@@ -35,6 +35,8 @@ class _ControlledSiteHandler(BaseHTTPRequestHandler):
             self._send(503, b'{"error":"controlled failure"}')
         elif self.path == "/ready":
             self._send(200, b'<a id="destination" href="/done">Ready</a>')
+        elif self.path == "/healthy":
+            self._send(200, b"<title>Healthy page</title><p>All clear</p>")
         elif self.path == "/":
             self._send(
                 200,
@@ -241,6 +243,16 @@ class BrowserMonitoringEndToEndTests(unittest.TestCase):
             database["browser_screenshots"].documents[0]["content"],
             result["screenshot"],
         )
+
+    def test_real_chromium_reports_a_successful_browser_check(self):
+        result = self._run_local_check("/healthy")
+
+        self.assertTrue(result["navigation_ok"])
+        self.assertEqual(result["status"], "healthy")
+        self.assertIsNone(result["navigation_error"])
+        self.assertEqual(result["page_title"], "Healthy page")
+        self.assertEqual(result["http_status"], 200)
+        self.assertIsNone(result["screenshot"])
 
     def test_real_chromium_records_http_failure_and_redirect(self):
         result = self._run_local_check("/redirect")

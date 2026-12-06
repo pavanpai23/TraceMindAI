@@ -28,6 +28,7 @@ from app.monitoring.browser_proxy import (
 from app.monitoring.browser_checks import (
     _browser_request_url_is_allowed,
     _safe_url,
+    browser_runtime_diagnostic,
     classify_browser_status,
     run_browser_check,
 )
@@ -1260,6 +1261,76 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
 
 
 class BrowserCheckServiceTests(unittest.TestCase):
+    def test_missing_chromium_is_reported_as_actionable_critical_error(self):
+        class FakeChromium:
+            executable_path = "C:\\missing\\chromium.exe"
+
+        class FakePlaywrightManager:
+            def __enter__(self):
+                return SimpleNamespace(chromium=FakeChromium())
+
+            def __exit__(self, *_args):
+                return False
+
+        playwright_package = types.ModuleType("playwright")
+        sync_api = types.ModuleType("playwright.sync_api")
+        sync_api.sync_playwright = FakePlaywrightManager
+        with (
+            patch.dict(
+                sys.modules,
+                {"playwright": playwright_package, "playwright.sync_api": sync_api},
+            ),
+            patch("pathlib.Path.is_file", return_value=False),
+        ):
+            diagnostic = browser_runtime_diagnostic()
+
+        self.assertFalse(diagnostic["available"])
+        self.assertIn("Chromium executable is missing", diagnostic["message"])
+
+        with (
+            patch(
+                "app.monitoring.browser_checks.browser_runtime_diagnostic",
+                return_value=diagnostic,
+            ),
+            patch("app.monitoring.browser_checks.parse_website_url"),
+            patch("app.monitoring.browser_checks.resolve_public_addresses"),
+        ):
+            result = run_browser_check(
+                {
+                    "url": "https://health.example.org/",
+                    "timeout_ms": 2000,
+                    "expected_selector": None,
+                    "expected_text": None,
+                }
+            )
+
+        self.assertFalse(result["navigation_ok"])
+        self.assertEqual(result["status"], "critical")
+        self.assertEqual(result["navigation_error"], "browser_engine_unavailable")
+        self.assertIn(
+            "python -m playwright install --with-deps chromium",
+            result["navigation_error_detail"],
+        )
+        serialized = _serialize_result(
+            {
+                "result_id": result["result_id"],
+                "target_id": "f" * 32,
+                "checked_at": result["checked_at"],
+                "status": result["status"],
+                "navigation_ok": result["navigation_ok"],
+                "navigation_error": result["navigation_error"],
+                "navigation_error_detail": result["navigation_error_detail"],
+                "javascript_errors": [],
+                "console_errors": [],
+                "failed_requests": [],
+                "failed_assertions": [],
+            }
+        )
+        self.assertEqual(
+            serialized["navigation_error_detail"],
+            result["navigation_error_detail"],
+        )
+
     def test_browser_health_rules_keep_javascript_failures_critical(self):
         self.assertEqual(
             classify_browser_status(True, [], [], [], []),
@@ -1587,6 +1658,14 @@ class BrowserCheckServiceTests(unittest.TestCase):
                 sys.modules,
                 {"playwright": playwright_package, "playwright.sync_api": sync_api},
             ),
+            patch(
+                "app.monitoring.browser_checks.browser_runtime_diagnostic",
+                return_value={
+                    "available": True,
+                    "executable_path": "mock-chromium",
+                    "message": None,
+                },
+            ),
             patch("app.monitoring.browser_checks.SafeBrowserProxy") as proxy_class,
             patch("app.monitoring.browser_checks.parse_website_url"),
             patch("app.monitoring.browser_checks.resolve_public_addresses"),
@@ -1708,6 +1787,14 @@ class BrowserCheckServiceTests(unittest.TestCase):
             patch.dict(
                 sys.modules,
                 {"playwright": playwright_package, "playwright.sync_api": sync_api},
+            ),
+            patch(
+                "app.monitoring.browser_checks.browser_runtime_diagnostic",
+                return_value={
+                    "available": True,
+                    "executable_path": "mock-chromium",
+                    "message": None,
+                },
             ),
             patch("app.monitoring.browser_checks.SafeBrowserProxy") as proxy_class,
             patch("app.monitoring.browser_checks.parse_website_url"),

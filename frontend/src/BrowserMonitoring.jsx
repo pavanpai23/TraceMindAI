@@ -509,6 +509,9 @@ export default function BrowserMonitoring() {
           {selectedResult.navigation_error && (
             <p className="browser-result-error"><AlertTriangle size={16} />{selectedResult.navigation_error}</p>
           )}
+          {selectedResult.navigation_error_detail && (
+            <p className="browser-result-error">{selectedResult.navigation_error_detail}</p>
+          )}
           <p>
             Page: {selectedResult.page_title || "Untitled"} · HTTP{" "}
             {selectedResult.http_status ?? "—"} · Page load{" "}

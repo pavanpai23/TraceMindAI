@@ -294,9 +294,20 @@ python -m pip install -r requirements.txt && python -m playwright install --with
 python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT
 ```
 
-`--with-deps` installs the Linux system libraries Chromium needs during build.
-For local Windows development, use the PowerShell commands above without
-`--with-deps`. Review the selected Render instance's memory and startup limits;
+The backend pins Playwright to `1.65.3`; its `install chromium` command downloads
+the matching Chromium revision, and `--with-deps` installs the Linux libraries
+Chromium requires. The service logs the resolved executable at startup and
+records an actionable error in failed browser results if the binary or runtime
+dependencies are unavailable. Keep **Root Directory** set to `backend` so both
+commands and the requirements file resolve correctly. For local Windows
+development, use the PowerShell commands above without `--with-deps`.
+
+If Render's native build cannot install OS packages with this command, use a
+Render Docker web service with a Dockerfile that installs Playwright's Linux
+dependencies and Chromium; a Python requirements install alone does not
+provide either. Chromium runs with its sandbox enabled, so the selected Render
+runtime must permit Chromium sandbox operation. Review the selected Render
+instance's memory and startup limits;
 Chromium uses substantially more resources than the socket monitor. The worker
 is bounded to two browser sessions per backend process and uses a five-minute
 check lease. Keep one backend instance for the documented two-session limit;

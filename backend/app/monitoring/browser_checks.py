@@ -3,6 +3,7 @@ import re
 import time
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from .browser_proxy import SafeBrowserProxy
@@ -25,6 +26,72 @@ HEALTH_SCORES = {
     "offline": 0,
     "pending": None,
 }
+PLAYWRIGHT_INSTALL_COMMAND = (
+    "python -m pip install -r requirements.txt && "
+    "python -m playwright install --with-deps chromium"
+)
+
+
+class BrowserEngineUnavailableError(RuntimeError):
+    pass
+
+
+def browser_runtime_diagnostic():
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return {
+            "available": False,
+            "executable_path": None,
+            "message": (
+                "The Playwright Python package is missing. Configure the Render "
+                f"build command to run: {PLAYWRIGHT_INSTALL_COMMAND}"
+            ),
+        }
+
+    try:
+        with sync_playwright() as playwright:
+            executable_path = Path(playwright.chromium.executable_path)
+    except Exception as error:
+        return {
+            "available": False,
+            "executable_path": None,
+            "message": (
+                "Playwright could not inspect its Chromium runtime "
+                f"({_safe_message(error)}). Rebuild with: "
+                f"{PLAYWRIGHT_INSTALL_COMMAND}"
+            ),
+        }
+
+    if not executable_path.is_file():
+        return {
+            "available": False,
+            "executable_path": str(executable_path),
+            "message": (
+                "The Playwright Chromium executable is missing at "
+                f"{executable_path}. Rebuild with: {PLAYWRIGHT_INSTALL_COMMAND}"
+            ),
+        }
+
+    return {
+        "available": True,
+        "executable_path": str(executable_path),
+        "message": None,
+    }
+
+
+def log_browser_runtime_diagnostic():
+    diagnostic = browser_runtime_diagnostic()
+    if diagnostic["available"]:
+        logger.info(
+            "Playwright Chromium is available at %s.",
+            diagnostic["executable_path"],
+        )
+    else:
+        logger.error(
+            "Browser monitoring engine unavailable: %s",
+            diagnostic["message"],
+        )
 
 
 def _safe_url(value):
@@ -163,6 +230,7 @@ def run_browser_check(target):
     final_url = None
     navigation_ok = False
     navigation_error = None
+    navigation_error_detail = None
     page_load_ms = None
 
     try:
@@ -171,6 +239,9 @@ def run_browser_check(target):
 
         parsed_target = parse_website_url(target["url"])
         resolve_public_addresses(parsed_target.hostname)
+        diagnostic = browser_runtime_diagnostic()
+        if not diagnostic["available"]:
+            raise BrowserEngineUnavailableError(diagnostic["message"])
         with SafeBrowserProxy() as proxy:
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(
@@ -369,6 +440,13 @@ def run_browser_check(target):
                     browser.close()
     except UnsafeWebsiteUrl:
         navigation_error = "unsafe_target"
+    except BrowserEngineUnavailableError as error:
+        navigation_error = "browser_engine_unavailable"
+        navigation_error_detail = _safe_message(error)
+        logger.error(
+            "Browser monitoring engine unavailable: %s",
+            navigation_error_detail,
+        )
     except Exception as error:
         logger.info("Browser check could not start (%s).", type(error).__name__)
         error_message = str(error).lower()
@@ -376,8 +454,21 @@ def run_browser_check(target):
             navigation_error = "browser_crashed"
         elif isinstance(error, ImportError) or type(error).__name__ == "Error":
             navigation_error = "browser_engine_unavailable"
+            navigation_error_detail = (
+                "Chromium could not launch: "
+                f"{_safe_message(error)}. Rebuild with: "
+                f"{PLAYWRIGHT_INSTALL_COMMAND}. If the error reports missing "
+                "shared libraries, ensure the Render build installs Linux "
+                "dependencies; Chromium sandbox permission errors require a "
+                "runtime that supports Chromium's sandbox."
+            )
         else:
             navigation_error = "browser_check_failed"
+        if navigation_error == "browser_engine_unavailable":
+            logger.error(
+                "Browser monitoring engine unavailable: %s",
+                navigation_error_detail or _safe_message(error),
+            )
 
     duration_ms = round((time.perf_counter() - started) * 1000, 1)
     status = classify_browser_status(
@@ -395,6 +486,7 @@ def run_browser_check(target):
         "health_score": HEALTH_SCORES[status],
         "navigation_ok": navigation_ok,
         "navigation_error": navigation_error,
+        "navigation_error_detail": navigation_error_detail,
         "http_status": response_status,
         "page_load_ms": page_load_ms,
         "check_duration_ms": duration_ms,
