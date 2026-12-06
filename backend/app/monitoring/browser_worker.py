@@ -30,7 +30,7 @@ async def _wait_or_stop(stop_event, timeout):
 async def _run_one(target, semaphore):
     async with semaphore:
         try:
-            result = await asyncio.to_thread(run_browser_check, target)
+            result = await run_browser_check(target)
             try:
                 result["incident_intelligence"] = await asyncio.to_thread(
                     correlate_browser_incident,

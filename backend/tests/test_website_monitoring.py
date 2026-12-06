@@ -8,7 +8,7 @@ import unittest
 import types
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import certifi
 import dns.resolver
@@ -1260,29 +1260,31 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
         self.assertEqual(self.database["browser_screenshots"].documents, [])
 
 
-class BrowserCheckServiceTests(unittest.TestCase):
-    def test_missing_chromium_is_reported_as_actionable_critical_error(self):
+class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_chromium_is_reported_as_actionable_critical_error(self):
         class FakeChromium:
             executable_path = "C:\\missing\\chromium.exe"
 
         class FakePlaywrightManager:
-            def __enter__(self):
+            async def __aenter__(self):
                 return SimpleNamespace(chromium=FakeChromium())
 
-            def __exit__(self, *_args):
+            async def __aexit__(self, *_args):
                 return False
 
         playwright_package = types.ModuleType("playwright")
-        sync_api = types.ModuleType("playwright.sync_api")
-        sync_api.sync_playwright = FakePlaywrightManager
+        playwright_package.__path__ = []
+        async_api = types.ModuleType("playwright.async_api")
+        async_api.async_playwright = FakePlaywrightManager
+        async_api.TimeoutError = TimeoutError
         with (
             patch.dict(
                 sys.modules,
-                {"playwright": playwright_package, "playwright.sync_api": sync_api},
+                {"playwright": playwright_package, "playwright.async_api": async_api},
             ),
             patch("pathlib.Path.is_file", return_value=False),
         ):
-            diagnostic = browser_runtime_diagnostic()
+            diagnostic = await browser_runtime_diagnostic()
 
         self.assertFalse(diagnostic["available"])
         self.assertIn("Chromium executable is missing", diagnostic["message"])
@@ -1290,12 +1292,13 @@ class BrowserCheckServiceTests(unittest.TestCase):
         with (
             patch(
                 "app.monitoring.browser_checks.browser_runtime_diagnostic",
+                new_callable=AsyncMock,
                 return_value=diagnostic,
             ),
             patch("app.monitoring.browser_checks.parse_website_url"),
             patch("app.monitoring.browser_checks.resolve_public_addresses"),
         ):
-            result = run_browser_check(
+            result = await run_browser_check(
                 {
                     "url": "https://health.example.org/",
                     "timeout_ms": 2000,
@@ -1330,6 +1333,62 @@ class BrowserCheckServiceTests(unittest.TestCase):
             serialized["navigation_error_detail"],
             result["navigation_error_detail"],
         )
+
+    async def test_browser_launch_failure_reports_actionable_diagnostics(self):
+        manager = MagicMock()
+        proxy = MagicMock()
+        proxy.__enter__.return_value.endpoint = "http://127.0.0.1:12345"
+
+        class FakeChromium:
+            async def launch(self, **_kwargs):
+                raise RuntimeError("Host system is missing shared libraries")
+
+        class FakePlaywrightManager:
+            async def __aenter__(self):
+                return SimpleNamespace(chromium=FakeChromium())
+
+            async def __aexit__(self, *_args):
+                manager.exited = True
+                return False
+
+        with (
+            patch(
+                "playwright.async_api.async_playwright",
+                return_value=FakePlaywrightManager(),
+            ),
+            patch(
+                "app.monitoring.browser_checks.browser_runtime_diagnostic",
+                new_callable=AsyncMock,
+                return_value={
+                    "available": True,
+                    "executable_path": "mock-chromium",
+                    "message": None,
+                },
+            ),
+            patch(
+                "app.monitoring.browser_checks.SafeBrowserProxy",
+                return_value=proxy,
+            ),
+            patch("app.monitoring.browser_checks.resolve_public_addresses"),
+        ):
+            result = await run_browser_check(
+                {
+                    "url": "https://health.example.org/",
+                    "timeout_ms": 2000,
+                    "expected_selector": None,
+                    "expected_text": None,
+                }
+            )
+
+        self.assertEqual(result["status"], "critical")
+        self.assertEqual(result["navigation_error"], "browser_engine_unavailable")
+        self.assertIn("missing shared libraries", result["navigation_error_detail"])
+        self.assertIn(
+            "python -m playwright install --with-deps chromium",
+            result["navigation_error_detail"],
+        )
+        self.assertTrue(manager.exited)
+        proxy.__exit__.assert_called_once()
 
     def test_browser_health_rules_keep_javascript_failures_critical(self):
         self.assertEqual(
@@ -1589,7 +1648,7 @@ class BrowserCheckServiceTests(unittest.TestCase):
         )
         self.assertEqual(safe, "https://example.org/path")
 
-    def test_browser_navigation_timeout_is_offline_and_captures_screenshot(self):
+    async def test_browser_navigation_timeout_is_offline_and_captures_screenshot(self):
         class FakePlaywrightTimeoutError(Exception):
             pass
 
@@ -1603,26 +1662,26 @@ class BrowserCheckServiceTests(unittest.TestCase):
             def on(self, *_args):
                 pass
 
-            def goto(self, *_args, **_kwargs):
+            async def goto(self, *_args, **_kwargs):
                 raise FakePlaywrightTimeoutError()
 
-            def screenshot(self, **_kwargs):
+            async def screenshot(self, **_kwargs):
                 return b"timeout-screenshot"
 
         class FakeContext:
             def __init__(self):
                 self.closed = False
 
-            def add_init_script(self, _script):
+            async def add_init_script(self, _script):
                 pass
 
-            def new_page(self):
+            async def new_page(self):
                 return FakePage()
 
-            def route(self, *_args):
+            async def route(self, *_args):
                 pass
 
-            def close(self):
+            async def close(self):
                 self.closed = True
 
         class FakeBrowser:
@@ -1630,36 +1689,38 @@ class BrowserCheckServiceTests(unittest.TestCase):
                 self.context = FakeContext()
                 self.closed = False
 
-            def new_context(self, **_kwargs):
+            async def new_context(self, **_kwargs):
                 return self.context
 
-            def close(self):
+            async def close(self):
                 self.closed = True
 
         browser = FakeBrowser()
 
         class FakeChromium:
-            def launch(self, **_kwargs):
+            async def launch(self, **_kwargs):
                 return browser
 
         class FakePlaywrightManager:
-            def __enter__(self):
+            async def __aenter__(self):
                 return types.SimpleNamespace(chromium=FakeChromium())
 
-            def __exit__(self, *_args):
+            async def __aexit__(self, *_args):
                 return False
 
         playwright_package = types.ModuleType("playwright")
-        sync_api = types.ModuleType("playwright.sync_api")
-        sync_api.TimeoutError = FakePlaywrightTimeoutError
-        sync_api.sync_playwright = FakePlaywrightManager
+        playwright_package.__path__ = []
+        async_api = types.ModuleType("playwright.async_api")
+        async_api.TimeoutError = FakePlaywrightTimeoutError
+        async_api.async_playwright = FakePlaywrightManager
         with (
             patch.dict(
                 sys.modules,
-                {"playwright": playwright_package, "playwright.sync_api": sync_api},
+                {"playwright": playwright_package, "playwright.async_api": async_api},
             ),
             patch(
                 "app.monitoring.browser_checks.browser_runtime_diagnostic",
+                new_callable=AsyncMock,
                 return_value={
                     "available": True,
                     "executable_path": "mock-chromium",
@@ -1673,7 +1734,7 @@ class BrowserCheckServiceTests(unittest.TestCase):
             proxy_class.return_value.__enter__.return_value.endpoint = (
                 "http://127.0.0.1:12345"
             )
-            result = run_browser_check(
+            result = await run_browser_check(
                 {
                     "url": "https://health.example.org/",
                     "timeout_ms": 2000,
@@ -1689,7 +1750,7 @@ class BrowserCheckServiceTests(unittest.TestCase):
         self.assertTrue(browser.context.closed)
         self.assertTrue(browser.closed)
 
-    def test_browser_check_records_errors_and_closes_context_and_browser(self):
+    async def test_browser_check_records_errors_and_closes_context_and_browser(self):
         class FakePlaywrightTimeoutError(Exception):
             pass
 
@@ -1721,7 +1782,7 @@ class BrowserCheckServiceTests(unittest.TestCase):
             def on(self, name, callback):
                 self.listeners[name] = callback
 
-            def goto(self, *_args, **_kwargs):
+            async def goto(self, *_args, **_kwargs):
                 self.listeners["pageerror"](RuntimeError("api_key=super-secret"))
                 self.listeners["console"](FakeConsoleMessage())
                 self.listeners["requestfailed"](FakeRequest())
@@ -1732,10 +1793,10 @@ class BrowserCheckServiceTests(unittest.TestCase):
             def url(self):
                 return "https://health.example.org/"
 
-            def title(self):
+            async def title(self):
                 return "Healthy title"
 
-            def screenshot(self, **_kwargs):
+            async def screenshot(self, **_kwargs):
                 return b"mock-png"
 
         class FakeContext:
@@ -1743,16 +1804,16 @@ class BrowserCheckServiceTests(unittest.TestCase):
                 self.page = FakePage()
                 self.closed = False
 
-            def new_page(self):
+            async def new_page(self):
                 return self.page
 
-            def route(self, *_args):
+            async def route(self, *_args):
                 pass
 
-            def add_init_script(self, _script):
+            async def add_init_script(self, _script):
                 pass
 
-            def close(self):
+            async def close(self):
                 self.closed = True
 
         class FakeBrowser:
@@ -1760,36 +1821,38 @@ class BrowserCheckServiceTests(unittest.TestCase):
                 self.context = FakeContext()
                 self.closed = False
 
-            def new_context(self, **_kwargs):
+            async def new_context(self, **_kwargs):
                 return self.context
 
-            def close(self):
+            async def close(self):
                 self.closed = True
 
         browser = FakeBrowser()
 
         class FakeChromium:
-            def launch(self, **_kwargs):
+            async def launch(self, **_kwargs):
                 return browser
 
         class FakePlaywrightManager:
-            def __enter__(self):
+            async def __aenter__(self):
                 return types.SimpleNamespace(chromium=FakeChromium())
 
-            def __exit__(self, *_args):
+            async def __aexit__(self, *_args):
                 return False
 
         playwright_package = types.ModuleType("playwright")
-        sync_api = types.ModuleType("playwright.sync_api")
-        sync_api.TimeoutError = FakePlaywrightTimeoutError
-        sync_api.sync_playwright = FakePlaywrightManager
+        playwright_package.__path__ = []
+        async_api = types.ModuleType("playwright.async_api")
+        async_api.TimeoutError = FakePlaywrightTimeoutError
+        async_api.async_playwright = FakePlaywrightManager
         with (
             patch.dict(
                 sys.modules,
-                {"playwright": playwright_package, "playwright.sync_api": sync_api},
+                {"playwright": playwright_package, "playwright.async_api": async_api},
             ),
             patch(
                 "app.monitoring.browser_checks.browser_runtime_diagnostic",
+                new_callable=AsyncMock,
                 return_value={
                     "available": True,
                     "executable_path": "mock-chromium",
@@ -1803,7 +1866,7 @@ class BrowserCheckServiceTests(unittest.TestCase):
             proxy_class.return_value.__enter__.return_value.endpoint = (
                 "http://127.0.0.1:12345"
             )
-            result = run_browser_check(
+            result = await run_browser_check(
                 {
                     "url": "https://health.example.org/",
                     "timeout_ms": 10000,

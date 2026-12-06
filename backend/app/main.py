@@ -109,7 +109,7 @@ def _safe_agent_batch_validation_diagnostics(errors):
 
 @asynccontextmanager
 async def lifespan(_app):
-    log_browser_runtime_diagnostic()
+    await log_browser_runtime_diagnostic()
     stop_event = asyncio.Event()
     worker_task = asyncio.create_task(monitoring_worker(stop_event))
     browser_worker_task = asyncio.create_task(browser_monitoring_worker(stop_event))

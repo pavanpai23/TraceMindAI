@@ -1,3 +1,4 @@
+import asyncio
 import ipaddress
 import copy
 import threading
@@ -12,11 +13,15 @@ from urllib.parse import urlsplit
 
 def _chromium_is_installed():
     try:
-        from playwright.sync_api import sync_playwright
+        from playwright.async_api import async_playwright
     except ImportError:
         return False
-    with sync_playwright() as playwright:
-        return Path(playwright.chromium.executable_path).is_file()
+
+    async def check_installation():
+        async with async_playwright() as playwright:
+            return Path(playwright.chromium.executable_path).is_file()
+
+    return asyncio.run(check_installation())
 
 
 class _ControlledSiteHandler(BaseHTTPRequestHandler):
@@ -136,7 +141,7 @@ def _test_host_port(authority, default_port):
     _chromium_is_installed(),
     "Install Playwright Chromium to run local browser integration tests.",
 )
-class BrowserMonitoringEndToEndTests(unittest.TestCase):
+class BrowserMonitoringEndToEndTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(
@@ -154,7 +159,7 @@ class BrowserMonitoringEndToEndTests(unittest.TestCase):
         cls.server.server_close()
         cls.thread.join(timeout=2)
 
-    def _run_local_check(self, path, timeout_ms=10000, steps=None):
+    async def _run_local_check(self, path, timeout_ms=10000, steps=None):
         from app.monitoring.browser_checks import run_browser_check
 
         local_address = ipaddress.ip_address("127.0.0.1")
@@ -180,7 +185,7 @@ class BrowserMonitoringEndToEndTests(unittest.TestCase):
                 side_effect=_test_host_port,
             ),
         ):
-            return run_browser_check(
+            return await run_browser_check(
                 {
                     "url": f"{self.base_url}{path}",
                     "timeout_ms": timeout_ms,
@@ -190,8 +195,8 @@ class BrowserMonitoringEndToEndTests(unittest.TestCase):
                 }
             )
 
-    def test_real_chromium_records_page_errors_actions_and_failure_screenshot(self):
-        result = self._run_local_check(
+    async def test_real_chromium_records_page_errors_actions_and_failure_screenshot(self):
+        result = await self._run_local_check(
             "/",
             steps=[
                 {"action": "fill", "selector": "#name", "value": "TraceMind"},
@@ -244,8 +249,8 @@ class BrowserMonitoringEndToEndTests(unittest.TestCase):
             result["screenshot"],
         )
 
-    def test_real_chromium_reports_a_successful_browser_check(self):
-        result = self._run_local_check("/healthy")
+    async def test_real_chromium_reports_a_successful_browser_check(self):
+        result = await self._run_local_check("/healthy")
 
         self.assertTrue(result["navigation_ok"])
         self.assertEqual(result["status"], "healthy")
@@ -254,8 +259,8 @@ class BrowserMonitoringEndToEndTests(unittest.TestCase):
         self.assertEqual(result["http_status"], 200)
         self.assertIsNone(result["screenshot"])
 
-    def test_real_chromium_records_http_failure_and_redirect(self):
-        result = self._run_local_check("/redirect")
+    async def test_real_chromium_records_http_failure_and_redirect(self):
+        result = await self._run_local_check("/redirect")
 
         self.assertTrue(result["navigation_ok"])
         self.assertEqual(result["http_status"], 503)
@@ -264,8 +269,8 @@ class BrowserMonitoringEndToEndTests(unittest.TestCase):
             any(item["status"] == 503 for item in result["failed_requests"])
         )
 
-    def test_real_chromium_timeout_records_offline_status_and_screenshot(self):
-        result = self._run_local_check("/slow", timeout_ms=2000)
+    async def test_real_chromium_timeout_records_offline_status_and_screenshot(self):
+        result = await self._run_local_check("/slow", timeout_ms=2000)
 
         self.assertFalse(result["navigation_ok"])
         self.assertEqual(result["navigation_error"], "navigation_timeout")

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 import time
@@ -36,9 +37,9 @@ class BrowserEngineUnavailableError(RuntimeError):
     pass
 
 
-def browser_runtime_diagnostic():
+async def browser_runtime_diagnostic():
     try:
-        from playwright.sync_api import sync_playwright
+        from playwright.async_api import async_playwright
     except ImportError:
         return {
             "available": False,
@@ -50,7 +51,7 @@ def browser_runtime_diagnostic():
         }
 
     try:
-        with sync_playwright() as playwright:
+        async with async_playwright() as playwright:
             executable_path = Path(playwright.chromium.executable_path)
     except Exception as error:
         return {
@@ -80,8 +81,8 @@ def browser_runtime_diagnostic():
     }
 
 
-def log_browser_runtime_diagnostic():
-    diagnostic = browser_runtime_diagnostic()
+async def log_browser_runtime_diagnostic():
+    diagnostic = await browser_runtime_diagnostic()
     if diagnostic["available"]:
         logger.info(
             "Playwright Chromium is available at %s.",
@@ -157,14 +158,14 @@ def classify_browser_status(
     return "healthy"
 
 
-def _run_configured_steps(page, target, failed_assertions, timeout_ms):
+async def _run_configured_steps(page, target, failed_assertions, timeout_ms):
     for step in target.get("steps", []):
         action = step["action"]
         selector = step.get("selector")
         value = step.get("value")
         try:
             if action == "navigate":
-                response = page.goto(
+                response = await page.goto(
                     urljoin(target["url"], value),
                     wait_until="domcontentloaded",
                     timeout=timeout_ms,
@@ -174,10 +175,15 @@ def _run_configured_steps(page, target, failed_assertions, timeout_ms):
                         {"kind": "navigation_step_failed", "value": value}
                     )
             elif action == "click":
-                page.locator(f"css={selector}").first.click(timeout=timeout_ms)
+                await page.locator(f"css={selector}").first.click(
+                    timeout=timeout_ms
+                )
             elif action == "fill":
                 locator = page.locator(f"css={selector}").first
-                field_type = locator.get_attribute("type", timeout=timeout_ms)
+                field_type = await locator.get_attribute(
+                    "type",
+                    timeout=timeout_ms,
+                )
                 if (field_type or "").lower() == "password":
                     failed_assertions.append(
                         {
@@ -186,14 +192,14 @@ def _run_configured_steps(page, target, failed_assertions, timeout_ms):
                         }
                     )
                     continue
-                locator.fill(value, timeout=timeout_ms)
+                await locator.fill(value, timeout=timeout_ms)
             elif action == "assert_visible":
-                page.locator(f"css={selector}").first.wait_for(
+                await page.locator(f"css={selector}").first.wait_for(
                     state="visible",
                     timeout=timeout_ms,
                 )
             elif action == "assert_text":
-                page.get_by_text(value, exact=False).first.wait_for(
+                await page.get_by_text(value, exact=False).first.wait_for(
                     state="visible",
                     timeout=timeout_ms,
                 )
@@ -216,7 +222,7 @@ def _run_configured_steps(page, target, failed_assertions, timeout_ms):
             )
 
 
-def run_browser_check(target):
+async def run_browser_check(target):
     started = time.perf_counter()
     checked_at = datetime.now(timezone.utc)
     result_id = uuid.uuid4().hex
@@ -234,61 +240,74 @@ def run_browser_check(target):
     page_load_ms = None
 
     try:
-        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-        from playwright.sync_api import sync_playwright
+        from playwright.async_api import (
+            TimeoutError as PlaywrightTimeoutError,
+            async_playwright,
+        )
 
         parsed_target = parse_website_url(target["url"])
-        resolve_public_addresses(parsed_target.hostname)
-        diagnostic = browser_runtime_diagnostic()
+        await asyncio.to_thread(resolve_public_addresses, parsed_target.hostname)
+        diagnostic = await browser_runtime_diagnostic()
         if not diagnostic["available"]:
             raise BrowserEngineUnavailableError(diagnostic["message"])
         with SafeBrowserProxy() as proxy:
-            with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(
-                    headless=True,
-                    chromium_sandbox=True,
-                    proxy={"server": proxy.endpoint, "bypass": ""},
-                    args=[
-                        "--proxy-bypass-list=<-loopback>",
-                        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-                        "--disable-quic",
-                        "--disable-background-networking",
-                    ],
-                )
+            async with async_playwright() as playwright:
                 try:
-                    context = browser.new_context(
+                    browser = await playwright.chromium.launch(
+                        headless=True,
+                        chromium_sandbox=True,
+                        proxy={"server": proxy.endpoint, "bypass": ""},
+                        args=[
+                            "--proxy-bypass-list=<-loopback>",
+                            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                            "--disable-quic",
+                            "--disable-background-networking",
+                        ],
+                    )
+                except Exception as error:
+                    raise BrowserEngineUnavailableError(
+                        "Chromium could not launch: "
+                        f"{_safe_message(error)}. Rebuild with: "
+                        f"{PLAYWRIGHT_INSTALL_COMMAND}. If the error reports "
+                        "missing shared libraries, ensure the Render build "
+                        "installs Linux dependencies; Chromium sandbox "
+                        "permission errors require a runtime that supports "
+                        "Chromium's sandbox."
+                    ) from error
+                try:
+                    context = await browser.new_context(
                         ignore_https_errors=False,
                         viewport={"width": 1280, "height": 720},
                         accept_downloads=False,
                         service_workers="block",
                     )
                     try:
-                        context.add_init_script(
+                        await context.add_init_script(
                             "for (const name of ['RTCPeerConnection', "
                             "'webkitRTCPeerConnection', 'WebTransport']) { "
                             "Object.defineProperty(globalThis, name, {"
                             "value: undefined, configurable: false, writable: false"
                             "}); }"
                         )
-                        page = context.new_page()
+                        page = await context.new_page()
                         page.set_default_navigation_timeout(target["timeout_ms"])
                         page.set_default_timeout(target["timeout_ms"])
                         request_count = 0
 
-                        def guard_request(route):
+                        async def guard_request(route):
                             nonlocal request_count
                             request_count += 1
                             if request_count > MAX_BROWSER_REQUESTS:
-                                route.abort()
+                                await route.abort()
                                 return
                             if not _browser_request_url_is_allowed(
                                 route.request.url
                             ):
-                                route.abort()
+                                await route.abort()
                                 return
-                            route.continue_()
+                            await route.continue_()
 
-                        context.route("**/*", guard_request)
+                        await context.route("**/*", guard_request)
 
                         def on_page_error(error):
                             if len(page_errors) < MAX_RECORDED_ERRORS:
@@ -339,7 +358,7 @@ def run_browser_check(target):
                         page.on("response", on_response)
                         navigation_started = time.perf_counter()
                         try:
-                            response = page.goto(
+                            response = await page.goto(
                                 target["url"],
                                 wait_until="domcontentloaded",
                                 timeout=target["timeout_ms"],
@@ -369,7 +388,7 @@ def run_browser_check(target):
                         if navigation_ok:
                             final_url = _safe_url(page.url)
                             try:
-                                page_title = _safe_message(page.title())
+                                page_title = _safe_message(await page.title())
                             except Exception as error:
                                 logger.info(
                                     "Browser title lookup failed (%s).",
@@ -378,7 +397,9 @@ def run_browser_check(target):
                                 page_title = None
                             if target.get("expected_selector"):
                                 try:
-                                    page.locator(target["expected_selector"]).first.wait_for(
+                                    await page.locator(
+                                        target["expected_selector"]
+                                    ).first.wait_for(
                                         state="visible",
                                         timeout=min(target["timeout_ms"], 5000),
                                     )
@@ -391,7 +412,7 @@ def run_browser_check(target):
                                     )
                             if target.get("expected_text"):
                                 try:
-                                    page.get_by_text(
+                                    await page.get_by_text(
                                         target["expected_text"],
                                         exact=False,
                                     ).first.wait_for(
@@ -405,7 +426,7 @@ def run_browser_check(target):
                                             "value": target["expected_text"],
                                         }
                                     )
-                            _run_configured_steps(
+                            await _run_configured_steps(
                                 page,
                                 target,
                                 failed_assertions,
@@ -421,7 +442,7 @@ def run_browser_check(target):
                             or (response_status is not None and response_status >= 400)
                         ):
                             try:
-                                screenshot = page.screenshot(
+                                screenshot = await page.screenshot(
                                     type="png",
                                     full_page=False,
                                     timeout=5000,
@@ -435,9 +456,9 @@ def run_browser_check(target):
                                 )
                                 screenshot = None
                     finally:
-                        context.close()
+                        await context.close()
                 finally:
-                    browser.close()
+                    await browser.close()
     except UnsafeWebsiteUrl:
         navigation_error = "unsafe_target"
     except BrowserEngineUnavailableError as error:
@@ -455,12 +476,11 @@ def run_browser_check(target):
         elif isinstance(error, ImportError) or type(error).__name__ == "Error":
             navigation_error = "browser_engine_unavailable"
             navigation_error_detail = (
-                "Chromium could not launch: "
-                f"{_safe_message(error)}. Rebuild with: "
-                f"{PLAYWRIGHT_INSTALL_COMMAND}. If the error reports missing "
-                "shared libraries, ensure the Render build installs Linux "
-                "dependencies; Chromium sandbox permission errors require a "
-                "runtime that supports Chromium's sandbox."
+                f"Chromium could not launch: {_safe_message(error)}. Rebuild "
+                f"with: {PLAYWRIGHT_INSTALL_COMMAND}. If the error reports "
+                "missing shared libraries, ensure the Render build installs "
+                "Linux dependencies; Chromium sandbox permission errors "
+                "require a runtime that supports Chromium's sandbox."
             )
         else:
             navigation_error = "browser_check_failed"
