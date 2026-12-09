@@ -1261,6 +1261,53 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
 
 
 class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_browser_runtime_diagnostic_verifies_sandboxed_launch(self):
+        launch_options = {}
+        browser_closed = False
+
+        class FakeBrowser:
+            async def close(self):
+                nonlocal browser_closed
+                browser_closed = True
+
+        class FakeChromium:
+            executable_path = "C:\\playwright\\chromium.exe"
+
+            async def launch(self, **kwargs):
+                launch_options.update(kwargs)
+                return FakeBrowser()
+
+        class FakePlaywrightManager:
+            async def __aenter__(self):
+                return SimpleNamespace(chromium=FakeChromium())
+
+            async def __aexit__(self, *_args):
+                return False
+
+        playwright_package = types.ModuleType("playwright")
+        playwright_package.__path__ = []
+        async_api = types.ModuleType("playwright.async_api")
+        async_api.async_playwright = FakePlaywrightManager
+        with (
+            patch.dict(
+                sys.modules,
+                {"playwright": playwright_package, "playwright.async_api": async_api},
+            ),
+            patch("pathlib.Path.is_file", return_value=True),
+        ):
+            diagnostic = await browser_runtime_diagnostic(verify_launch=True)
+
+        self.assertTrue(diagnostic["available"])
+        self.assertEqual(
+            diagnostic["executable_path"],
+            "C:\\playwright\\chromium.exe",
+        )
+        self.assertEqual(
+            launch_options,
+            {"headless": True, "chromium_sandbox": True},
+        )
+        self.assertTrue(browser_closed)
+
     async def test_missing_chromium_is_reported_as_actionable_critical_error(self):
         class FakeChromium:
             executable_path = "C:\\missing\\chromium.exe"

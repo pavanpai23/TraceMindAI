@@ -279,35 +279,60 @@ temporarily substitutes loopback-only URL/DNS checks; production browser
 monitoring continues to reject loopback and private destinations. The same test
 is skipped when Chromium is not installed.
 
-The repository has no Render service manifest or Dockerfile. For a Render
-Linux web service with **Root Directory** `backend`, use these commands:
+### Render Docker deployment
 
-**Build Command**
+Use the backend Docker image to provide the Chromium build and Linux libraries
+that match the pinned `playwright==1.65.3`. The official
+`mcr.microsoft.com/playwright/python:v1.65.3-noble` base image already contains
+both. The Docker build installs `backend/requirements.txt` without running
+`playwright install`, copies only the application, ML modules, and datasets,
+and runs as the image's non-root `pwuser`. FastAPI startup checks the Chromium
+executable and performs a headless launch with Chromium sandboxing enabled.
 
-```bash
-python -m pip install -r requirements.txt && python -m playwright install --with-deps chromium
-```
+Configure the Render web service exactly as follows:
 
-**Start Command**
+| Render setting | Value |
+| --- | --- |
+| Runtime | Docker |
+| Root Directory | `backend` |
+| Dockerfile Path | `Dockerfile` (relative to Root Directory) |
+| Docker Command | Leave empty to use the Dockerfile `CMD` (Uvicorn binds to Render's `PORT`) |
+| Health Check Path | `/health` |
 
-```bash
-python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT
-```
+Render provides `PORT` and `RENDER_EXTERNAL_URL`. Configure these service
+environment variables in Render's dashboard; do not copy a local `.env` file:
 
-The backend pins Playwright to `1.65.3`; its `install chromium` command downloads
-the matching Chromium revision, and `--with-deps` installs the Linux libraries
-Chromium requires. The service logs the resolved executable at startup and
-records an actionable error in failed browser results if the binary or runtime
-dependencies are unavailable. Keep **Root Directory** set to `backend` so both
-commands and the requirements file resolve correctly. For local Windows
-development, use the PowerShell commands above without `--with-deps`.
+- `TRACEMIND_ENVIRONMENT=production`
+- `FRONTEND_ORIGINS=https://trace-mind-ai-eight.vercel.app` (use the exact
+  deployed frontend origin)
+- `MONGODB_URI` (secret; required for persisted MongoDB features)
+- `MONGODB_DATABASE=tracemind_ai` (optional; this is the default)
+- `OPERATOR_USERNAME` and `OPERATOR_PASSWORD_HASH` (required for operator
+  authentication; generate the hash with `python -m app.operator_password`)
+- `AGENT_REGISTRATION_TOKEN` (secret; required if provisioning agents)
 
-If Render's native build cannot install OS packages with this command, use a
-Render Docker web service with a Dockerfile that installs Playwright's Linux
-dependencies and Chromium; a Python requirements install alone does not
-provide either. Chromium runs with its sandbox enabled, so the selected Render
-runtime must permit Chromium sandbox operation. Review the selected Render
-instance's memory and startup limits;
+Keep the existing Atlas network-access rules and production authentication,
+CSRF, and origin settings. Do not set `OPERATOR_SESSION_COOKIE_SECURE` to false.
+The Docker image keeps the Chromium sandbox enabled; do not add `--no-sandbox`
+or run the app as root. Choose a Render instance with sufficient memory for the
+backend and its bounded browser worker (up to two concurrent browser sessions).
+Screenshots remain in MongoDB, not on the ephemeral Render filesystem.
+
+To migrate an existing native Render service, create a parallel web service
+from the same repository and branch with the Docker settings above. Copy the
+existing service's environment variables securely through the Render
+dashboard, deploy the new service, and verify `/health`, startup logs, operator
+login/CSRF behavior, and a real browser-monitoring check. If the new service has
+a different URL, update the API rewrite destination in `frontend/vercel.json`
+and deploy the frontend change only after verifying the new backend. Keep the
+old service until the frontend and API are confirmed on the new service, then
+retire it. This repository change does not deploy or alter either service.
+
+For local Windows development, continue using the PowerShell setup above and
+install the browser with `python -m playwright install chromium`.
+Chromium runs with its sandbox enabled, so the selected Render runtime must
+permit Chromium sandbox operation. Review the selected Render instance's memory
+and startup limits;
 Chromium uses substantially more resources than the socket monitor. The worker
 is bounded to two browser sessions per backend process and uses a five-minute
 check lease. Keep one backend instance for the documented two-session limit;

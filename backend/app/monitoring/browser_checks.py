@@ -37,7 +37,7 @@ class BrowserEngineUnavailableError(RuntimeError):
     pass
 
 
-async def browser_runtime_diagnostic():
+async def browser_runtime_diagnostic(verify_launch=False):
     try:
         from playwright.async_api import async_playwright
     except ImportError:
@@ -53,24 +53,30 @@ async def browser_runtime_diagnostic():
     try:
         async with async_playwright() as playwright:
             executable_path = Path(playwright.chromium.executable_path)
+            if not executable_path.is_file():
+                return {
+                    "available": False,
+                    "executable_path": str(executable_path),
+                    "message": (
+                        "The Playwright Chromium executable is missing at "
+                        f"{executable_path}. Rebuild with: "
+                        f"{PLAYWRIGHT_INSTALL_COMMAND}"
+                    ),
+                }
+            if verify_launch:
+                browser = await playwright.chromium.launch(
+                    headless=True,
+                    chromium_sandbox=True,
+                )
+                await browser.close()
     except Exception as error:
         return {
             "available": False,
             "executable_path": None,
             "message": (
-                "Playwright could not inspect its Chromium runtime "
+                "Playwright could not verify its Chromium runtime "
                 f"({_safe_message(error)}). Rebuild with: "
                 f"{PLAYWRIGHT_INSTALL_COMMAND}"
-            ),
-        }
-
-    if not executable_path.is_file():
-        return {
-            "available": False,
-            "executable_path": str(executable_path),
-            "message": (
-                "The Playwright Chromium executable is missing at "
-                f"{executable_path}. Rebuild with: {PLAYWRIGHT_INSTALL_COMMAND}"
             ),
         }
 
@@ -82,10 +88,10 @@ async def browser_runtime_diagnostic():
 
 
 async def log_browser_runtime_diagnostic():
-    diagnostic = await browser_runtime_diagnostic()
+    diagnostic = await browser_runtime_diagnostic(verify_launch=True)
     if diagnostic["available"]:
         logger.info(
-            "Playwright Chromium is available at %s.",
+            "Playwright Chromium is available and launchable at %s.",
             diagnostic["executable_path"],
         )
     else:
