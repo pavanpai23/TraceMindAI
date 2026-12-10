@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import re
 import time
 import uuid
@@ -31,13 +32,22 @@ PLAYWRIGHT_INSTALL_COMMAND = (
     "python -m pip install -r requirements.txt && "
     "python -m playwright install --with-deps chromium"
 )
+DOCKER_PLAYWRIGHT_BROWSERS_PATH = "/ms-playwright"
 
 
 class BrowserEngineUnavailableError(RuntimeError):
     pass
 
 
+def _configure_playwright_browsers_path():
+    if Path(DOCKER_PLAYWRIGHT_BROWSERS_PATH).is_dir():
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = (
+            DOCKER_PLAYWRIGHT_BROWSERS_PATH
+        )
+
+
 async def browser_runtime_diagnostic(verify_launch=False):
+    _configure_playwright_browsers_path()
     try:
         from playwright.async_api import async_playwright
     except ImportError:
@@ -273,6 +283,7 @@ async def _run_configured_steps(page, target, failed_assertions, timeout_ms):
 
 
 async def run_browser_check(target):
+    _configure_playwright_browsers_path()
     started = time.perf_counter()
     checked_at = datetime.now(timezone.utc)
     result_id = uuid.uuid4().hex

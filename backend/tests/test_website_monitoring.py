@@ -2,12 +2,15 @@ import asyncio
 import copy
 import io
 import ipaddress
+import os
+import re
 import socket
 import ssl
 import sys
 import unittest
 import types
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -1350,6 +1353,76 @@ class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
             {"headless": True, "chromium_sandbox": True},
         )
         self.assertTrue(browser_closed)
+
+    async def test_browser_runtime_uses_bundled_executable_over_render_cache_override(self):
+        browser_executable_path = (
+            "/ms-playwright/chromium-1255/chrome-linux64/chrome"
+        )
+        test_case = self
+
+        class FakeChromium:
+            @property
+            def executable_path(self):
+                test_case.assertEqual(
+                    os.environ["PLAYWRIGHT_BROWSERS_PATH"],
+                    "/ms-playwright",
+                )
+                return browser_executable_path
+
+        class FakePlaywrightManager:
+            async def __aenter__(self):
+                return SimpleNamespace(chromium=FakeChromium())
+
+            async def __aexit__(self, *_args):
+                return False
+
+        playwright_package = types.ModuleType("playwright")
+        playwright_package.__path__ = []
+        async_api = types.ModuleType("playwright.async_api")
+        async_api.async_playwright = FakePlaywrightManager
+        with (
+            patch.dict(
+                sys.modules,
+                {"playwright": playwright_package, "playwright.async_api": async_api},
+            ),
+            patch.dict(
+                os.environ,
+                {"PLAYWRIGHT_BROWSERS_PATH": "/opt/render/.cache/ms-playwright"},
+            ),
+            patch.object(Path, "is_dir", return_value=True),
+            patch.object(Path, "is_file", return_value=True),
+        ):
+            diagnostic = await browser_runtime_diagnostic()
+
+            self.assertEqual(
+                os.environ["PLAYWRIGHT_BROWSERS_PATH"],
+                "/ms-playwright",
+            )
+            self.assertEqual(
+                diagnostic["executable_path"],
+                str(Path(browser_executable_path)),
+            )
+            self.assertTrue(diagnostic["available"])
+
+    def test_docker_image_and_python_playwright_versions_match(self):
+        backend_dir = Path(__file__).resolve().parents[1]
+        dockerfile = (backend_dir / "Dockerfile").read_text(encoding="utf-8")
+        requirements = (backend_dir / "requirements.txt").read_text(
+            encoding="utf-8"
+        )
+        image_match = re.search(
+            r"FROM mcr\.microsoft\.com/playwright/python:v([^-\s]+)-noble",
+            dockerfile,
+        )
+        package_match = re.search(
+            r"^playwright==([^\s]+)$",
+            requirements,
+            flags=re.MULTILINE,
+        )
+
+        self.assertIsNotNone(image_match)
+        self.assertIsNotNone(package_match)
+        self.assertEqual(image_match.group(1), package_match.group(1))
 
     async def test_missing_chromium_is_reported_as_actionable_critical_error(self):
         class FakeChromium:

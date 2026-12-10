@@ -289,6 +289,9 @@ both. The Docker build installs `backend/requirements.txt` without running
 `playwright install`, copies only the application, ML modules, and datasets,
 and runs as the image's non-root `pwuser`. FastAPI startup checks the Chromium
 executable and performs a headless launch with Chromium sandboxing enabled.
+The image's browser directory is `/ms-playwright`; do not set a conflicting
+`PLAYWRIGHT_BROWSERS_PATH` in Render's environment. Startup prefers the bundled
+directory when available, even if an inherited Render cache path is present.
 
 Configure the Render web service exactly as follows:
 
