@@ -144,6 +144,7 @@ def classify_browser_status(
     failed_requests,
     console_errors,
     navigation_error=None,
+    http_status=None,
 ):
     if navigation_error in {
         "browser_check_failed",
@@ -155,13 +156,56 @@ def classify_browser_status(
     if not navigation_ok:
         return "offline"
     if runtime_errors or failed_assertions or any(
-        item.get("is_api") or item.get("status", 0) >= 500
+        item.get("is_api")
+        or (
+            isinstance(item.get("status"), int)
+            and item["status"] >= 500
+        )
         for item in failed_requests
-    ):
+    ) or (isinstance(http_status, int) and http_status >= 500):
         return "critical"
     if failed_requests or console_errors:
         return "warning"
     return "healthy"
+
+
+def _browser_failure_reason(
+    status,
+    navigation_ok,
+    navigation_error,
+    navigation_error_detail,
+    runtime_errors,
+    failed_assertions,
+    failed_requests,
+    console_errors,
+    http_status,
+):
+    if navigation_error:
+        return navigation_error_detail or navigation_error
+    if not navigation_ok:
+        return "Navigation did not complete."
+    if runtime_errors:
+        return "JavaScript runtime error."
+    if failed_assertions:
+        kind = failed_assertions[0].get("kind", "assertion_failed")
+        return f"Browser check failed: {kind}."
+    if isinstance(http_status, int) and http_status >= 500:
+        return f"HTTP {http_status} server error."
+    for request in failed_requests:
+        if request.get("is_api"):
+            return "API request failed."
+        if (
+            isinstance(request.get("status"), int)
+            and request["status"] >= 500
+        ):
+            return f"HTTP {request['status']} request failed."
+        if request.get("failure_reason"):
+            return f"Request failed: {request['failure_reason']}."
+    if console_errors:
+        return "Console error."
+    if status == "critical":
+        return "Browser check failed without a specific failure detail."
+    return None
 
 
 async def _run_configured_steps(page, target, failed_assertions, timeout_ms):
@@ -390,6 +434,7 @@ async def run_browser_check(target):
                                 or "target closed" in error_message
                                 else "navigation_failed"
                             )
+                            navigation_error_detail = _safe_message(error)
 
                         if navigation_ok:
                             final_url = _safe_url(page.url)
@@ -490,6 +535,7 @@ async def run_browser_check(target):
             )
         else:
             navigation_error = "browser_check_failed"
+        navigation_error_detail = navigation_error_detail or _safe_message(error)
         if navigation_error == "browser_engine_unavailable":
             logger.error(
                 "Browser monitoring engine unavailable: %s",
@@ -504,12 +550,25 @@ async def run_browser_check(target):
         failed_requests,
         console_errors,
         navigation_error,
+        response_status,
+    )
+    failure_reason = _browser_failure_reason(
+        status,
+        navigation_ok,
+        navigation_error,
+        navigation_error_detail,
+        page_errors,
+        failed_assertions,
+        failed_requests,
+        console_errors,
+        response_status,
     )
     return {
         "result_id": result_id,
         "checked_at": checked_at,
         "status": status,
         "health_score": HEALTH_SCORES[status],
+        "failure_reason": failure_reason,
         "navigation_ok": navigation_ok,
         "navigation_error": navigation_error,
         "navigation_error_detail": navigation_error_detail,

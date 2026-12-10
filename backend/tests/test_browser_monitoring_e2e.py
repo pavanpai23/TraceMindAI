@@ -254,6 +254,7 @@ class BrowserMonitoringEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(result["navigation_ok"])
         self.assertEqual(result["status"], "healthy")
+        self.assertIsNone(result["failure_reason"])
         self.assertIsNone(result["navigation_error"])
         self.assertEqual(result["page_title"], "Healthy page")
         self.assertEqual(result["http_status"], 200)
@@ -265,6 +266,7 @@ class BrowserMonitoringEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["navigation_ok"])
         self.assertEqual(result["http_status"], 503)
         self.assertEqual(result["status"], "critical")
+        self.assertEqual(result["failure_reason"], "HTTP 503 server error.")
         self.assertTrue(
             any(item["status"] == 503 for item in result["failed_requests"])
         )

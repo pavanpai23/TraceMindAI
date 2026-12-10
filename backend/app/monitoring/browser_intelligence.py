@@ -16,6 +16,13 @@ MAX_CORRELATED_MESSAGE_LENGTH = 500
 
 
 def _utc_datetime(value):
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
@@ -30,8 +37,9 @@ def _browser_evidence(target, result):
     entries = []
     if result.get("navigation_error"):
         entries.append(f"navigation {result['navigation_error']}")
-    if result.get("http_status") is not None and result["http_status"] >= 400:
-        entries.append(f"HTTP {result['http_status']}")
+    http_status = result.get("http_status")
+    if isinstance(http_status, int) and http_status >= 400:
+        entries.append(f"HTTP {http_status}")
     entries.extend(
         f"JavaScript {message}"
         for message in result.get("javascript_errors", [])[:3]
@@ -45,6 +53,7 @@ def _browser_evidence(target, result):
         f"{request.get('url', '')} "
         f"{request.get('status') or request.get('failure_reason', 'failed')}"
         for request in result.get("failed_requests", [])[:5]
+        if isinstance(request, dict)
     )
     parsed_url = urlsplit(target["url"])
     url_context = f"{parsed_url.hostname or ''}{parsed_url.path or '/'}"
@@ -83,7 +92,14 @@ def correlate_browser_incident(target, result):
     if not application_id or not service_name:
         return {"status": "not_configured"}
 
-    checked_at = _utc_datetime(result.get("checked_at", datetime.now(timezone.utc)))
+    checked_at = _utc_datetime(
+        result.get("checked_at", datetime.now(timezone.utc))
+    )
+    if checked_at is None:
+        return {
+            "status": "correlation_unavailable",
+            "reason": "invalid_check_timestamp",
+        }
     window = timedelta(seconds=CORRELATION_WINDOW_SECONDS)
     start = checked_at - window
     end = checked_at + window
@@ -129,6 +145,8 @@ def correlate_browser_incident(target, result):
             if timestamp is None:
                 continue
             timestamp = _utc_datetime(timestamp)
+            if timestamp is None:
+                continue
             if start <= timestamp <= end:
                 records.append(
                     {

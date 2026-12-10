@@ -109,6 +109,7 @@ def _serialize_result(document):
         "checked_at": _isoformat(document["checked_at"]),
         "status": document["status"],
         "health_score": document.get("health_score"),
+        "failure_reason": document.get("failure_reason"),
         "navigation_ok": document["navigation_ok"],
         "navigation_error": document.get("navigation_error"),
         "navigation_error_detail": document.get("navigation_error_detail"),

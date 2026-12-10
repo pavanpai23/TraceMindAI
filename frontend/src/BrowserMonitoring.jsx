@@ -518,6 +518,11 @@ export default function BrowserMonitoring() {
             {selectedResult.page_load_ms ?? "—"} ms · Check{" "}
             {selectedResult.check_duration_ms ?? "—"} ms
           </p>
+          {selectedResult.failure_reason && (
+            <p className="browser-result-error">
+              Failure reason: {selectedResult.failure_reason}
+            </p>
+          )}
           <p className="browser-result-url">
             Final URL: {selectedResult.final_url || "Not available"}
           </p>
@@ -546,7 +551,16 @@ export default function BrowserMonitoring() {
               aria-label="Incident intelligence"
             >
               <h5>Correlated log evidence and root-cause hypothesis</h5>
-              {selectedResult.incident_intelligence.status === "not_configured" ? (
+              {selectedResult.incident_intelligence.status === "not_applicable" ? (
+                <p>Correlation is not applicable to a healthy browser check.</p>
+              ) : selectedResult.incident_intelligence.status === "correlation_unavailable" ? (
+                <p>
+                  Incident correlation failed
+                  {selectedResult.incident_intelligence.reason
+                    ? ` (${selectedResult.incident_intelligence.reason})`
+                    : ""}.
+                </p>
+              ) : selectedResult.incident_intelligence.status === "not_configured" ? (
                 <p>Configure an application ID and service name to correlate logs.</p>
               ) : selectedResult.incident_intelligence.status === "hypothesis_available" ? (
                 <>

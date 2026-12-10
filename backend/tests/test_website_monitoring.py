@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import io
 import ipaddress
@@ -27,12 +28,15 @@ from app.monitoring.browser_proxy import (
 )
 from app.monitoring.browser_checks import (
     _browser_request_url_is_allowed,
+    _browser_failure_reason,
+    _run_configured_steps,
     _safe_url,
     browser_runtime_diagnostic,
     classify_browser_status,
     run_browser_check,
 )
 from app.monitoring.browser_intelligence import correlate_browser_incident
+from app.monitoring.browser_worker import _run_one
 from app.monitoring.browser_repository import (
     BROWSER_SCREENSHOT_RETENTION_SECONDS,
     MAX_BROWSER_CHECKS_PER_CYCLE,
@@ -1075,6 +1079,7 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
             "navigation_ok": True,
             "navigation_error": None,
             "http_status": 200,
+            "failure_reason": "JavaScript runtime error.",
             "page_load_ms": 345.6,
             "check_duration_ms": 500.1,
             "page_title": "Test",
@@ -1091,6 +1096,10 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
         )
         self.assertEqual(history.status_code, 200, history.text)
         self.assertEqual(history.json()["history"][0]["status"], "critical")
+        self.assertEqual(
+            history.json()["history"][0]["failure_reason"],
+            "JavaScript runtime error.",
+        )
         self.assertEqual(history.json()["history"][0]["page_load_ms"], 345.6)
 
         result_response = self.client.get(
@@ -1261,6 +1270,40 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
 
 
 class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_browser_correlation_type_error_is_recorded_as_unavailable(self):
+        target = {
+            "target_id": "a" * 32,
+            "operator_username": "operator",
+            "interval_seconds": 300,
+        }
+        result = {
+            "result_id": "b" * 32,
+            "status": "critical",
+            "health_score": 25,
+            "javascript_errors": [],
+            "failed_requests": [],
+        }
+        with (
+            patch(
+                "app.monitoring.browser_worker.run_browser_check",
+                new_callable=AsyncMock,
+                return_value=result,
+            ),
+            patch(
+                "app.monitoring.browser_worker.correlate_browser_incident",
+                side_effect=TypeError("unexpected timestamp type"),
+            ),
+            patch(
+                "app.monitoring.browser_worker.record_browser_result"
+            ) as record_result,
+        ):
+            await _run_one(target, asyncio.Semaphore(1))
+
+        self.assertEqual(
+            record_result.call_args.args[1]["incident_intelligence"]["status"],
+            "correlation_unavailable",
+        )
+
     async def test_browser_runtime_diagnostic_verifies_sandboxed_launch(self):
         launch_options = {}
         browser_closed = False
@@ -1439,11 +1482,35 @@ class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_browser_health_rules_keep_javascript_failures_critical(self):
         self.assertEqual(
-            classify_browser_status(True, [], [], [], []),
+            classify_browser_status(True, [], [], [], [], http_status=200),
             "healthy",
+        )
+        self.assertIsNone(
+            _browser_failure_reason(
+                "healthy",
+                True,
+                None,
+                None,
+                [],
+                [],
+                [],
+                [],
+                200,
+            )
         )
         self.assertEqual(
             classify_browser_status(True, [], [], [], [{"status": 404}]),
+            "warning",
+        )
+        self.assertEqual(
+            classify_browser_status(
+                True,
+                [],
+                [],
+                [{"status": None, "failure_reason": "net::ERR_FAILED"}],
+                [],
+                http_status=200,
+            ),
             "warning",
         )
         self.assertEqual(
@@ -1464,6 +1531,57 @@ class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
                 navigation_error="browser_engine_unavailable",
             ),
             "critical",
+        )
+
+    async def test_browser_interaction_timeout_is_critical_with_recorded_reason(self):
+        test_case = self
+
+        class FakeLocator:
+            def __init__(self):
+                self.first = self
+
+            async def click(self, timeout):
+                test_case.assertEqual(timeout, 5000)
+                raise TimeoutError("click timed out")
+
+        class FakePage:
+            def locator(self, selector):
+                test_case.assertEqual(selector, "css=#continue")
+                return FakeLocator()
+
+        failed_assertions = []
+        await _run_configured_steps(
+            FakePage(),
+            {
+                "url": "https://health.example.org/",
+                "steps": [{"action": "click", "selector": "#continue"}],
+            },
+            failed_assertions,
+            5000,
+        )
+
+        status = classify_browser_status(
+            True,
+            [],
+            failed_assertions,
+            [],
+            [],
+            http_status=200,
+        )
+        self.assertEqual(status, "critical")
+        self.assertEqual(
+            _browser_failure_reason(
+                status,
+                True,
+                None,
+                None,
+                [],
+                failed_assertions,
+                [],
+                [],
+                200,
+            ),
+            "Browser check failed: click_failed.",
         )
 
     def test_screenshot_retention_index_and_expired_result_metadata(self):
@@ -1539,7 +1657,7 @@ class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
         checked_at = datetime.now(timezone.utc)
         records = [
             {
-                "timestamp": checked_at - timedelta(seconds=10),
+                "timestamp": (checked_at - timedelta(seconds=10)).isoformat(),
                 "severity": "ERROR",
                 "service": "checkout",
                 "message": "database connection timeout token=private-value",
@@ -1555,6 +1673,12 @@ class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
                 "severity": "ERROR",
                 "service": "checkout",
                 "message": "database unavailable",
+            },
+            {
+                "timestamp": "not-a-timestamp",
+                "severity": "ERROR",
+                "service": "checkout",
+                "message": "legacy malformed record",
             },
         ]
         cursor = MagicMock()
@@ -1614,6 +1738,7 @@ class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
             checked_at - timedelta(seconds=300),
         )
         self.assertEqual(result["status"], "hypothesis_available")
+        self.assertEqual(result["correlated_log_count"], 3)
         self.assertEqual(
             result["root_cause_hypothesis"]["assessment"],
             "hypothesis",
@@ -1628,6 +1753,13 @@ class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
             {"status": "critical"},
         )
         self.assertEqual(result, {"status": "not_configured"})
+        self.assertEqual(
+            correlate_browser_incident(
+                {"url": "https://shop.example.org/"},
+                {"status": "healthy"},
+            ),
+            {"status": "not_applicable"},
+        )
 
     def test_browser_proxy_pins_public_address_and_rejects_private_destinations(self):
         fake_socket = FakeSocket()
@@ -1792,6 +1924,7 @@ class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["status"], "offline")
         self.assertEqual(result["navigation_error"], "navigation_timeout")
+        self.assertEqual(result["failure_reason"], "navigation_timeout")
         self.assertIsNone(result["page_load_ms"])
         self.assertEqual(result["screenshot"], b"timeout-screenshot")
         self.assertTrue(browser.context.closed)

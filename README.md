@@ -206,7 +206,8 @@ configuration; use non-sensitive test data only.
 
 The browser result records navigation outcome, final URL, title, page-load and
 overall check duration, HTTP status, JavaScript runtime errors, console errors,
-failed requests, and failed assertions. A failure screenshot is stored in the
+failed requests, failed assertions, and a concise failure reason when applicable.
+A failure screenshot is stored in the
 private MongoDB `browser_screenshots` collection and is served only through an
 operator-authenticated endpoint. Screenshots are limited to 3 MiB. Browser
 health is deterministic: failed navigation is **Offline**; JavaScript runtime
