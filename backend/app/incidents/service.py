@@ -637,7 +637,8 @@ def _find_incident(database, event, session):
             .limit(1)
         )
         for incident in matches:
-            if event_time >= incident.get("first_seen_at", event_time):
+            first_seen = _as_utc(incident.get("first_seen_at", event_time))
+            if first_seen is not None and event_time >= first_seen:
                 return incident
         return None
 

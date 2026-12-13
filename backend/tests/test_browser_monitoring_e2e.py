@@ -231,9 +231,14 @@ class BrowserMonitoringEndToEndTests(unittest.IsolatedAsyncioTestCase):
             "target_id": "a" * 32,
             "operator_username": "local-e2e",
             "interval_seconds": 300,
+            "check_lease_token": "local-e2e-lease",
         }
         database["browser_targets"].documents.append(
-            {"target_id": target["target_id"], "check_running": True}
+            {
+                "target_id": target["target_id"],
+                "check_running": True,
+                "check_lease_token": target["check_lease_token"],
+            }
         )
         with patch(
             "app.monitoring.browser_repository.get_database",
@@ -248,6 +253,10 @@ class BrowserMonitoringEndToEndTests(unittest.IsolatedAsyncioTestCase):
             database["browser_screenshots"].documents[0]["content"],
             result["screenshot"],
         )
+        self.assertEqual(
+            database["browser_targets"].documents[0]["check_state"],
+            "completed",
+        )
 
     async def test_real_chromium_reports_a_successful_browser_check(self):
         result = await self._run_local_check("/healthy")
@@ -258,6 +267,8 @@ class BrowserMonitoringEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result["navigation_error"])
         self.assertEqual(result["page_title"], "Healthy page")
         self.assertEqual(result["http_status"], 200)
+        self.assertGreaterEqual(result["page_load_ms"], 0)
+        self.assertGreaterEqual(result["check_duration_ms"], 0)
         self.assertIsNone(result["screenshot"])
 
     async def test_real_chromium_records_http_failure_and_redirect(self):

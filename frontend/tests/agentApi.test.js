@@ -72,3 +72,25 @@ test("startAgentAnalysis reports missing agents and backend failures clearly", a
     }
   }
 });
+
+test("startAgentAnalysis explains a backend request timeout", async () => {
+  const originalPost = client.post;
+  client.post = async () => {
+    const error = new Error(
+      "The request timed out after 10 seconds. Check the latest status before retrying.",
+    );
+    error.code = "ECONNABORTED";
+    throw error;
+  };
+
+  try {
+    await assert.rejects(
+      startAgentAnalysis("c".repeat(32), {}),
+      (error) =>
+        error instanceof AgentApiError &&
+        error.message.includes("Check the latest status before retrying."),
+    );
+  } finally {
+    client.post = originalPost;
+  }
+});

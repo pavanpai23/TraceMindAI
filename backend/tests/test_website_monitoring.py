@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import certifi
 import dns.resolver
 from fastapi.testclient import TestClient
+from pymongo.errors import PyMongoError
 
 from app.main import app
 from app.monitoring.checks import (
@@ -44,10 +45,13 @@ from app.monitoring.browser_repository import (
     BROWSER_SCREENSHOT_RETENTION_SECONDS,
     MAX_BROWSER_CHECKS_PER_CYCLE,
     _serialize_result,
+    _serialize_target,
     claim_due_browser_targets,
     create_browser_target,
     ensure_browser_indexes,
+    fail_browser_check,
     get_browser_screenshot,
+    request_browser_check,
     record_browser_result,
 )
 from app.monitoring.repository import (
@@ -128,6 +132,8 @@ class FakeCollection:
         for document in self.documents:
             if self._matches(document, query):
                 document.update(copy.deepcopy(update.get("$set", {})))
+                for key in update.get("$unset", {}):
+                    document.pop(key, None)
                 return type(
                     "UpdateResult",
                     (),
@@ -180,6 +186,8 @@ class FakeCollection:
                     if operator == "$ne" and actual == expected:
                         return False
                     if operator == "$in" and actual not in expected:
+                        return False
+                    if operator == "$exists" and (key in document) is not expected:
                         return False
             elif document.get(key) != value:
                 return False
@@ -581,6 +589,15 @@ class MonitoringRepositoryTests(unittest.TestCase):
         )
         self.database_patch.start()
         self.addCleanup(self.database_patch.stop)
+
+    def test_summary_reuses_the_dashboard_website_snapshot(self):
+        with patch("app.monitoring.repository.list_websites") as list_sites:
+            summary = get_monitoring_summary([])
+
+        list_sites.assert_not_called()
+        self.assertEqual(summary["total_websites"], 0)
+        self.assertEqual(summary["pending"], 0)
+
     def test_alerts_are_created_once_per_downtime_and_recovery(self):
         website = create_website(
             "Authorized test site",
@@ -724,6 +741,22 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
                     response.headers.get("access-control-allow-origin"),
                     origin,
                 )
+
+    def test_mongodb_read_failures_return_a_retryable_service_error(self):
+        login = self.sign_in()
+        self.assertEqual(login.status_code, 200, login.text)
+
+        with patch(
+            "app.monitoring.routes.list_websites",
+            side_effect=PyMongoError("test-only database failure"),
+        ):
+            response = self.client.get("/websites")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.json()["detail"],
+            "Website monitoring is temporarily unavailable.",
+        )
 
     def test_registered_site_stays_pending_until_a_real_check_is_recorded(self):
         login = self.sign_in()
@@ -1006,6 +1039,7 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
         self.assertEqual(created.status_code, 201, created.text)
         target = created.json()["target"]
         self.assertEqual(target["last_status"], "pending")
+        self.assertEqual(target["check_state"], "idle")
         self.assertEqual(len(target["steps"]), 3)
         self.assertEqual(target["application_id"], "checkout-prod")
         self.assertEqual(target["service_name"], "checkout")
@@ -1063,6 +1097,13 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
             headers=headers,
         )
         self.assertEqual(queued.status_code, 202, queued.text)
+        self.assertEqual(queued.json()["status"], "queued")
+        self.assertEqual(
+            self.client.get(
+                f"/browser-monitoring/targets/{target_id}"
+            ).json()["target"]["check_state"],
+            "queued",
+        )
         self.assertEqual(
             self.client.post(
                 f"/browser-monitoring/targets/{target_id}/checks",
@@ -1073,6 +1114,7 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
         claimed = claim_due_browser_targets()
         self.assertEqual(len(claimed), 1)
         self.assertEqual(claimed[0]["target_id"], target_id)
+        self.assertEqual(claimed[0]["check_state"], "running")
         self.assertEqual(claim_due_browser_targets(), [])
 
         result = {
@@ -1094,6 +1136,11 @@ class WebsiteMonitoringApiTests(unittest.TestCase):
             "screenshot": b"private-png",
         }
         record_browser_result(claimed[0], result)
+        persisted_target = self.client.get(
+            f"/browser-monitoring/targets/{target_id}"
+        ).json()["target"]
+        self.assertEqual(persisted_target["check_state"], "completed")
+        self.assertEqual(persisted_target["last_status"], "critical")
         history = self.client.get(
             f"/browser-monitoring/targets/{target_id}/history?page=1&limit=10"
         )
@@ -1726,6 +1773,56 @@ class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
             claimed = claim_due_browser_targets()
         self.assertEqual(len(claimed), MAX_BROWSER_CHECKS_PER_CYCLE)
 
+    def test_browser_job_states_recover_expired_leases_without_stale_writes(self):
+        database = FakeDatabase()
+        with patch(
+            "app.monitoring.browser_repository.get_database",
+            return_value=database,
+        ):
+            target = create_browser_target(
+                "operator",
+                {
+                    "name": "Target",
+                    "url": "https://health.example.org/",
+                    "environment": "test",
+                    "timeout_ms": 10000,
+                    "interval_seconds": 3600,
+                    "expected_text": None,
+                    "expected_selector": None,
+                    "steps": [],
+                    "enabled": True,
+                },
+            )
+            target_id = target["target_id"]
+            self.assertEqual(target["check_state"], "idle")
+            self.assertTrue(request_browser_check(target_id, "operator"))
+            self.assertFalse(request_browser_check(target_id, "operator"))
+            queued = database["browser_targets"].find_one(
+                {"target_id": target_id}
+            )
+            self.assertEqual(_serialize_target(queued)["check_state"], "queued")
+
+            first_claim = claim_due_browser_targets()[0]
+            old_lease_token = first_claim["check_lease_token"]
+            self.assertEqual(first_claim["check_state"], "running")
+            database["browser_targets"].documents[0]["check_lease_until"] = (
+                datetime.now(timezone.utc) - timedelta(seconds=1)
+            )
+
+            reclaimed = claim_due_browser_targets()[0]
+            self.assertNotEqual(reclaimed["check_lease_token"], old_lease_token)
+            self.assertFalse(fail_browser_check(first_claim))
+            self.assertEqual(
+                _serialize_target(database["browser_targets"].documents[0])[
+                    "check_state"
+                ],
+                "running",
+            )
+            self.assertTrue(fail_browser_check(reclaimed))
+            failed = _serialize_target(database["browser_targets"].documents[0])
+            self.assertEqual(failed["check_state"], "failed")
+            self.assertIn("next scheduled check", failed["check_error"])
+
     def test_browser_incident_correlates_sanitized_logs_into_hypothesis(self):
         checked_at = datetime.now(timezone.utc)
         records = [
@@ -1905,17 +2002,33 @@ class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
             pass
 
         class FakePage:
+            url = "https://health.example.org/partial"
+
+            def __init__(self):
+                self.listeners = {}
+
             def set_default_navigation_timeout(self, _timeout):
                 pass
 
             def set_default_timeout(self, _timeout):
                 pass
 
-            def on(self, *_args):
-                pass
+            def on(self, name, callback):
+                self.listeners[name] = callback
 
             async def goto(self, *_args, **_kwargs):
+                self.listeners["response"](
+                    SimpleNamespace(
+                        status=200,
+                        request=SimpleNamespace(
+                            is_navigation_request=lambda: True
+                        ),
+                    )
+                )
                 raise FakePlaywrightTimeoutError()
+
+            async def title(self):
+                return "Partially loaded page"
 
             async def screenshot(self, **_kwargs):
                 return b"timeout-screenshot"
@@ -1999,6 +2112,10 @@ class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["navigation_error"], "navigation_timeout")
         self.assertEqual(result["failure_reason"], "navigation_timeout")
         self.assertIsNone(result["page_load_ms"])
+        self.assertEqual(result["http_status"], 200)
+        self.assertEqual(result["page_title"], "Partially loaded page")
+        self.assertEqual(result["final_url"], "https://health.example.org/partial")
+        self.assertGreaterEqual(result["check_duration_ms"], 0)
         self.assertEqual(result["screenshot"], b"timeout-screenshot")
         self.assertTrue(browser.context.closed)
         self.assertTrue(browser.closed)
@@ -2016,6 +2133,9 @@ class BrowserCheckServiceTests(unittest.IsolatedAsyncioTestCase):
             url = "https://api.example.org/private?token=do-not-save"
             method = "GET"
             resource_type = "fetch"
+
+            def is_navigation_request(self):
+                return True
 
         class FakeResponse:
             status = 503

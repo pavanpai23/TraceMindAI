@@ -27,6 +27,9 @@ development session cookies remain same-site. Set `VITE_API_BASE_URL` when
 using a different backend host locally. Production builds use the same-origin
 `/api` path, which Vercel rewrites to the Render backend. This keeps operator
 session cookies first-party instead of relying on cross-site cookie support.
+Frontend API requests time out after 10 seconds. Browser checks are queued and
+run asynchronously; if a queue request times out, refresh the target state
+before retrying because the backend rejects duplicate queued or running checks.
 
 ## MongoDB Atlas analysis history
 
@@ -217,6 +220,11 @@ is **Healthy**. A newly registered target is **Pending**.
 The score is 100 (Healthy), 75 (Warning), 25 (Critical), 0 (Offline), and
 unset (Pending). Browser engine failures and browser crashes are **Critical**
 rather than misreported as target outages.
+Target responses expose job state separately from health: `idle`, `queued`,
+`running`, `completed`, or `failed`. While a new check is queued or running,
+the displayed health remains the last completed result. Each active job has an
+expiring ownership lease; expired leases can be reclaimed, and an older worker
+cannot overwrite the result of a newer lease.
 
 For optional log correlation, configure both `application_id` and
 `service_name` on a browser target. TraceMind matches the environment and

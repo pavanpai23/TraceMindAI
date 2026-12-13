@@ -10,6 +10,9 @@ export class OperatorApiError extends Error {
 
 function safeError(error, fallback) {
   const status = error.response?.status ?? null;
+  if (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT") {
+    return new OperatorApiError(error.message, status);
+  }
   if (status === 401) {
     return new OperatorApiError("Sign in with a valid operator account.", status);
   }

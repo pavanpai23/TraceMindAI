@@ -184,8 +184,9 @@ def get_website(website_id):
     return _serialize_website(document) if document else None
 
 
-def get_monitoring_summary():
-    websites = list_websites(limit=MAX_REGISTERED_WEBSITES)
+def get_monitoring_summary(websites=None):
+    if websites is None:
+        websites = list_websites(limit=MAX_REGISTERED_WEBSITES)
     online = sum(website["is_reachable"] is True for website in websites)
     offline = sum(website["is_reachable"] is False for website in websites)
     checked = [website for website in websites if website["total_checks"] > 0]

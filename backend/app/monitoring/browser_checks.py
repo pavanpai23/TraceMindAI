@@ -399,6 +399,9 @@ async def run_browser_check(target):
                                 )
 
                         def on_response(response):
+                            nonlocal response_status
+                            if response.request.is_navigation_request():
+                                response_status = response.status
                             if response.status < 400 or len(failed_requests) >= MAX_RECORDED_ERRORS:
                                 return
                             request = response.request
@@ -447,16 +450,27 @@ async def run_browser_check(target):
                             )
                             navigation_error_detail = _safe_message(error)
 
-                        if navigation_ok:
-                            final_url = _safe_url(page.url)
+                        try:
+                            current_url = _safe_url(page.url)
+                            if current_url != "[invalid URL]":
+                                final_url = current_url
+                        except Exception as error:
+                            logger.info(
+                                "Browser URL lookup failed (%s).",
+                                type(error).__name__,
+                            )
+                        if navigation_ok or final_url:
                             try:
-                                page_title = _safe_message(await page.title())
+                                page_title = _safe_message(
+                                    await asyncio.wait_for(page.title(), timeout=1)
+                                )
                             except Exception as error:
                                 logger.info(
                                     "Browser title lookup failed (%s).",
                                     type(error).__name__,
                                 )
-                                page_title = None
+
+                        if navigation_ok:
                             if target.get("expected_selector"):
                                 try:
                                     await page.locator(

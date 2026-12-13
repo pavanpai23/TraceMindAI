@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.incidents.repository import get_incident, update_incident
 from app.incidents.service import (
+    _as_utc,
     _make_event,
     _record_event,
     ensure_incident_indexes,
@@ -85,10 +86,14 @@ class FakeCollection:
             for key, value in update.get("$inc", {}).items():
                 document[key] = document.get(key, 0) + value
             for key, value in update.get("$max", {}).items():
-                if key not in document or document[key] < value:
+                if key not in document or self._comparable(
+                    document[key]
+                ) < self._comparable(value):
                     document[key] = value
             for key, value in update.get("$min", {}).items():
-                if key not in document or document[key] > value:
+                if key not in document or self._comparable(
+                    document[key]
+                ) > self._comparable(value):
                     document[key] = value
             for key, value in update.get("$addToSet", {}).items():
                 if value not in document.setdefault(key, []):
@@ -103,6 +108,14 @@ class FakeCollection:
                     target.append(copy.deepcopy(value))
             return SimpleNamespace(matched_count=1, modified_count=1)
         return SimpleNamespace(matched_count=0, modified_count=0)
+
+    @staticmethod
+    def _comparable(value):
+        if isinstance(value, datetime):
+            if value.tzinfo is None or value.utcoffset() is None:
+                return value.replace(tzinfo=timezone.utc)
+            return value.astimezone(timezone.utc)
+        return value
 
     def delete_one(self, query, **_kwargs):
         for index, document in enumerate(self.documents):
@@ -256,6 +269,80 @@ class IncidentCorrelationTests(unittest.TestCase):
         _record_event(self.database, event, now)
         _record_event(self.database, later, now)
         self.assertEqual(len(self.database["incidents"].documents), 2)
+
+    def test_recovery_correlation_normalizes_naive_mongo_timestamps(self):
+        now = datetime.now(timezone.utc)
+        failure = _make_event(
+            "website-failure",
+            "website",
+            "website_failure",
+            now,
+            "critical",
+            "Website connection timed out",
+            resource_key="website:site-1",
+        )
+        incident_id = _record_event(self.database, failure, now)
+        self.database["incidents"].documents[0]["first_seen_at"] = now.replace(
+            tzinfo=None
+        )
+
+        recovery = _make_event(
+            "website-recovery",
+            "website",
+            "recovery",
+            now + timedelta(seconds=30),
+            "info",
+            "Website recovered",
+            resource_key="website:site-1",
+            is_recovery=True,
+        )
+        self.assertEqual(_record_event(self.database, recovery, now), incident_id)
+        self.assertEqual(
+            self.database["incident_events"].documents[-1]["incident_id"],
+            incident_id,
+        )
+
+    def test_malformed_incident_timestamps_are_ignored_safely(self):
+        self.assertIsNone(_as_utc("not-a-timestamp"))
+        parsed = _as_utc("2026-12-13T10:00:00+02:00")
+        self.assertEqual(parsed, datetime(2026, 12, 13, 8, tzinfo=timezone.utc))
+        self.assertIsNone(
+            _make_event(
+                "invalid-time",
+                "agent_log",
+                "log_error",
+                "not-a-timestamp",
+                "error",
+                "Malformed source timestamp",
+            )
+        )
+
+    def test_recovery_with_malformed_stored_timestamp_is_ignored(self):
+        now = datetime.now(timezone.utc)
+        failure = _make_event(
+            "malformed-first-seen-failure",
+            "website",
+            "website_failure",
+            now,
+            "critical",
+            "Website connection timed out",
+            resource_key="website:site-2",
+        )
+        _record_event(self.database, failure, now)
+        self.database["incidents"].documents[0]["first_seen_at"] = "not-a-timestamp"
+        recovery = _make_event(
+            "malformed-first-seen-recovery",
+            "website",
+            "recovery",
+            now + timedelta(seconds=30),
+            "info",
+            "Website recovered",
+            resource_key="website:site-2",
+            is_recovery=True,
+        )
+
+        self.assertIsNone(_record_event(self.database, recovery, now))
+        self.assertEqual(len(self.database["incident_events"].documents), 1)
 
     def test_reconcile_imports_real_monitor_browser_log_and_ml_evidence(self):
         now = datetime.now(timezone.utc)

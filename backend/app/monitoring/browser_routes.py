@@ -336,7 +336,7 @@ def update_target(
             )
         raise HTTPException(
             status_code=409,
-            detail="The browser target is currently being checked.",
+            detail="The browser target has a queued or running check.",
         )
     return {"target": _database_call(get_browser_target, target_id, owner)}
 
@@ -357,7 +357,7 @@ def enqueue_browser_check(
             status_code=409,
             detail="A browser check is already queued or running.",
         )
-    return {"queued": True, "target_id": target_id}
+    return {"queued": True, "status": "queued", "target_id": target_id}
 
 
 @router.get("/targets/{target_id}/history")
@@ -417,8 +417,15 @@ def remove_browser_target(
     request: Request,
     target_id: str = Path(pattern=TARGET_ID_PATTERN.pattern),
 ):
-    if not _database_call(delete_browser_target, target_id, _owner(request)):
+    owner = _owner(request)
+    if not _database_call(delete_browser_target, target_id, owner):
+        target = _database_call(get_browser_target, target_id, owner)
+        if target is not None and target["check_state"] in {"queued", "running"}:
+            raise HTTPException(
+                status_code=409,
+                detail="A queued or running browser check must finish before deletion.",
+            )
         raise HTTPException(
             status_code=404,
-            detail="Browser target was not found or is currently running.",
+            detail="Browser target was not found.",
         )

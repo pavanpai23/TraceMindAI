@@ -25,8 +25,8 @@ export function deleteWebsite(websiteId) {
   return client.delete(`/websites/${websiteId}`);
 }
 
-export function getBrowserMonitoringDashboard() {
-  return client.get("/browser-monitoring/targets");
+export function getBrowserMonitoringDashboard(signal) {
+  return client.get("/browser-monitoring/targets", { signal });
 }
 
 export function getBrowserTargetHistory(targetId, page = 1) {

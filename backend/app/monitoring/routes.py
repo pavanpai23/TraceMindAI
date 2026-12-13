@@ -124,7 +124,7 @@ def read_websites(request: Request):
         list_websites,
         MAX_REGISTERED_WEBSITES,
     )
-    summary = _database_call(get_monitoring_summary)
+    summary = _database_call(get_monitoring_summary, websites)
     return {"websites": websites, "summary": summary}
 
 

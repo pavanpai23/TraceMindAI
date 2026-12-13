@@ -63,6 +63,16 @@ def _isoformat(value):
 
 
 def _serialize_target(document):
+    check_state = document.get("check_state")
+    if check_state not in {"idle", "queued", "running", "completed", "failed"}:
+        if document.get("run_requested"):
+            check_state = "queued"
+        elif document.get("check_running"):
+            check_state = "running"
+        elif document.get("last_checked_at"):
+            check_state = "completed"
+        else:
+            check_state = "idle"
     return {
         "target_id": document["target_id"],
         "name": document["name"],
@@ -89,6 +99,8 @@ def _serialize_target(document):
         "last_page_load_ms": document.get("last_page_load_ms"),
         "last_result_id": document.get("last_result_id"),
         "check_running": document.get("check_running", False),
+        "check_state": check_state,
+        "check_error": document.get("check_error"),
     }
 
 
@@ -155,6 +167,8 @@ def create_browser_target(operator_username, values):
         "last_failed_request_count": 0,
         "check_running": False,
         "run_requested": False,
+        "check_state": "idle",
+        "check_error": None,
     }
     database["browser_targets"].insert_one(document)
     return _serialize_target(document)
@@ -205,11 +219,14 @@ def update_browser_target(target_id, operator_username, values):
             "target_id": target_id,
             "operator_username": operator_username,
             "check_running": {"$ne": True},
+            "run_requested": {"$ne": True},
         },
         {
             "$set": {
                 **values,
                 "run_requested": False,
+                "check_state": "idle",
+                "check_error": None,
                 "next_check_at": datetime.now(timezone.utc),
             }
         },
@@ -227,7 +244,13 @@ def request_browser_check(target_id, operator_username):
             "check_running": {"$ne": True},
             "run_requested": {"$ne": True},
         },
-        {"$set": {"run_requested": True}},
+        {
+            "$set": {
+                "run_requested": True,
+                "check_state": "queued",
+                "check_error": None,
+            }
+        },
     )
     return result.modified_count > 0
 
@@ -245,12 +268,21 @@ def claim_due_browser_targets():
                         "$or": [
                             {"run_requested": True},
                             {"next_check_at": {"$lte": now}},
+                            {
+                                "check_running": True,
+                                "check_lease_until": {"$lte": now},
+                            },
+                            {
+                                "check_running": True,
+                                "check_lease_until": {"$exists": False},
+                            },
                         ]
                     },
                     {
                         "$or": [
                             {"check_running": {"$ne": True}},
                             {"check_lease_until": {"$lte": now}},
+                            {"check_lease_until": {"$exists": False}},
                         ]
                     },
                 ],
@@ -263,24 +295,45 @@ def claim_due_browser_targets():
     claimed = []
     for document in documents:
         lease_until = now + timedelta(seconds=CHECK_LEASE_SECONDS)
+        lease_token = uuid.uuid4().hex
+        claim_query = {
+            "target_id": document["target_id"],
+            "enabled": True,
+            "check_running": document.get("check_running", False),
+            "next_check_at": document["next_check_at"],
+        }
+        if document.get("check_running") is True:
+            claim_query["check_lease_until"] = document.get("check_lease_until")
+        else:
+            claim_query["run_requested"] = document.get("run_requested", False)
         result = database["browser_targets"].update_one(
-            {
-                "target_id": document["target_id"],
-                "enabled": True,
-                "check_running": document.get("check_running", False),
-                "next_check_at": document["next_check_at"],
-            },
+            claim_query,
             {
                 "$set": {
                     "check_running": True,
                     "run_requested": False,
+                    "check_state": "running",
+                    "check_error": None,
                     "check_lease_until": lease_until,
+                    "check_lease_token": lease_token,
                     "next_check_at": now
                     + timedelta(seconds=document["interval_seconds"]),
                 }
             },
         )
         if result.modified_count:
+            document.update(
+                {
+                    "check_running": True,
+                    "run_requested": False,
+                    "check_state": "running",
+                    "check_error": None,
+                    "check_lease_until": lease_until,
+                    "check_lease_token": lease_token,
+                    "next_check_at": now
+                    + timedelta(seconds=document["interval_seconds"]),
+                }
+            )
             claimed.append(document)
     return claimed
 
@@ -304,21 +357,12 @@ def record_browser_result(target, result):
     )
     with database.client.start_session() as session:
         with session.start_transaction():
-            if screenshot_id:
-                database["browser_screenshots"].insert_one(
-                    {
-                        "result_id": result["result_id"],
-                        "target_id": target["target_id"],
-                        "operator_username": target["operator_username"],
-                        "content_type": "image/png",
-                        "content": result["screenshot"],
-                        "created_at": checked_at,
-                    },
-                    session=session,
-                )
-            database["browser_history"].insert_one(document, session=session)
             update = database["browser_targets"].update_one(
-                {"target_id": target["target_id"], "check_running": True},
+                {
+                    "target_id": target["target_id"],
+                    "check_running": True,
+                    "check_lease_token": target["check_lease_token"],
+                },
                 {
                     "$set": {
                         "last_checked_at": checked_at,
@@ -334,29 +378,58 @@ def record_browser_result(target, result):
                         "last_page_load_ms": result.get("page_load_ms"),
                         "last_result_id": result["result_id"],
                         "check_running": False,
+                        "run_requested": False,
+                        "check_state": "completed",
+                        "check_error": None,
                         "check_lease_until": None,
                         "next_check_at": checked_at
                         + timedelta(seconds=target["interval_seconds"]),
-                    }
+                    },
+                    "$unset": {"check_lease_token": ""},
                 },
                 session=session,
             )
             if not update.matched_count:
                 raise ValueError("The browser check lease is no longer active.")
+            if screenshot_id:
+                database["browser_screenshots"].insert_one(
+                    {
+                        "result_id": result["result_id"],
+                        "target_id": target["target_id"],
+                        "operator_username": target["operator_username"],
+                        "content_type": "image/png",
+                        "content": result["screenshot"],
+                        "created_at": checked_at,
+                    },
+                    session=session,
+                )
+            database["browser_history"].insert_one(document, session=session)
 
 
 def fail_browser_check(target):
-    get_database()["browser_targets"].update_one(
-        {"target_id": target["target_id"]},
+    result = get_database()["browser_targets"].update_one(
+        {
+            "target_id": target["target_id"],
+            "check_running": True,
+            "check_lease_token": target["check_lease_token"],
+        },
         {
             "$set": {
                 "check_running": False,
+                "run_requested": False,
+                "check_state": "failed",
+                "check_error": (
+                    "The browser job could not be completed. "
+                    "It will be retried on the next scheduled check."
+                ),
                 "check_lease_until": None,
                 "next_check_at": datetime.now(timezone.utc)
                 + timedelta(seconds=target["interval_seconds"]),
-            }
+            },
+            "$unset": {"check_lease_token": ""},
         },
     )
+    return bool(result.matched_count)
 
 
 def list_browser_history(target_id, operator_username, limit, offset):
@@ -402,6 +475,7 @@ def delete_browser_target(target_id, operator_username):
             "target_id": target_id,
             "operator_username": operator_username,
             "check_running": {"$ne": True},
+            "run_requested": {"$ne": True},
         },
         {"_id": 0, "target_id": 1},
     )
@@ -422,6 +496,7 @@ def delete_browser_target(target_id, operator_username):
                     "target_id": target_id,
                     "operator_username": operator_username,
                     "check_running": {"$ne": True},
+                    "run_requested": {"$ne": True},
                 },
                 session=session,
             )

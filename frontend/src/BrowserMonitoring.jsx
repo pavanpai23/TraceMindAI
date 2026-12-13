@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Camera,
@@ -64,6 +64,7 @@ export default function BrowserMonitoring() {
   const [targets, setTargets] = useState([]);
   const [summary, setSummary] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [historyError, setHistoryError] = useState("");
   const [saving, setSaving] = useState(false);
   const [editingTargetId, setEditingTargetId] = useState("");
   const [error, setError] = useState("");
@@ -78,10 +79,14 @@ export default function BrowserMonitoring() {
   const [screenshotUrl, setScreenshotUrl] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const refreshInFlight = useRef(false);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (signal) => {
+    if (refreshInFlight.current) return;
+    refreshInFlight.current = true;
     try {
-      const response = await getBrowserMonitoringDashboard();
+      const response = await getBrowserMonitoringDashboard(signal);
+      if (signal?.aborted) return;
       if (!Array.isArray(response.data?.targets)) {
         throw new Error("The browser monitoring response was invalid.");
       }
@@ -89,6 +94,7 @@ export default function BrowserMonitoring() {
       setSummary(response.data.summary);
       setError("");
     } catch (requestError) {
+      if (signal?.aborted) return;
       setError(
         browserApiError(
           requestError,
@@ -96,14 +102,45 @@ export default function BrowserMonitoring() {
         ),
       );
     } finally {
-      setLoading(false);
+      refreshInFlight.current = false;
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
+  const loadHistory = async (targetId, page, append = false) => {
+    setHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const response = await getBrowserTargetHistory(targetId, page);
+      const pageItems = Array.isArray(response.data?.history)
+        ? response.data.history
+        : [];
+      setHistory((current) => append ? [...current, ...pageItems] : pageItems);
+      setHistoryPage(page);
+      setHistoryHasMore(pageItems.length === 20);
+    } catch (requestError) {
+      setHistoryError(
+        browserApiError(
+          requestError,
+          append
+            ? "Unable to load more browser check history."
+            : "Unable to load browser check history.",
+        ),
+      );
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
   useEffect(() => {
-    const initialLoad = window.setTimeout(() => refresh(), 0);
-    const timer = window.setInterval(() => refresh(), 15000);
+    const controller = new AbortController();
+    const initialLoad = window.setTimeout(() => refresh(controller.signal), 0);
+    const timer = window.setInterval(
+      () => refresh(controller.signal),
+      15000,
+    );
     return () => {
+      controller.abort();
       window.clearTimeout(initialLoad);
       window.clearInterval(timer);
     };
@@ -115,55 +152,20 @@ export default function BrowserMonitoring() {
       setHistory([]);
       setHistoryPage(1);
       setHistoryHasMore(false);
+      setHistoryError("");
       return;
     }
     setExpandedTargetId(targetId);
     setHistory([]);
     setHistoryPage(1);
     setHistoryHasMore(false);
-    setHistoryLoading(true);
+    setHistoryError("");
     setError("");
-    try {
-      const response = await getBrowserTargetHistory(targetId, 1);
-      const pageItems = Array.isArray(response.data?.history)
-        ? response.data.history
-        : [];
-      setHistory(pageItems);
-      setHistoryHasMore(pageItems.length === 20);
-    } catch (requestError) {
-      setError(
-        browserApiError(
-          requestError,
-          "Unable to load browser check history.",
-        ),
-      );
-    } finally {
-      setHistoryLoading(false);
-    }
+    await loadHistory(targetId, 1);
   };
 
   const loadMoreHistory = async (targetId) => {
-    const nextPage = historyPage + 1;
-    setHistoryLoading(true);
-    setError("");
-    try {
-      const response = await getBrowserTargetHistory(targetId, nextPage);
-      const pageItems = Array.isArray(response.data?.history)
-        ? response.data.history
-        : [];
-      setHistory((current) => [...current, ...pageItems]);
-      setHistoryPage(nextPage);
-      setHistoryHasMore(pageItems.length === 20);
-    } catch (requestError) {
-      setError(
-        browserApiError(
-          requestError,
-          "Unable to load more browser check history.",
-        ),
-      );
-    } finally {
-      setHistoryLoading(false);
-    }
+    await loadHistory(targetId, historyPage + 1, true);
   };
 
   useEffect(() => {
@@ -309,7 +311,21 @@ export default function BrowserMonitoring() {
         <Globe size={21} />
       </div>
 
-      {error && <p className="error-message" role="alert">{error}</p>}
+      {error && (
+        <div className="monitor-empty-state" role="alert">
+          <p className="error-message">{error}</p>
+          <button
+            type="button"
+            className="monitor-secondary-btn"
+            onClick={() => {
+              setLoading(true);
+              void refresh();
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       <div
         className="browser-summary"
@@ -370,6 +386,11 @@ export default function BrowserMonitoring() {
             <LoaderCircle size={25} className="monitor-spinner" />
             <span>Loading browser targets...</span>
           </div>
+        ) : error && targets.length === 0 ? (
+          <div className="monitor-empty-state">
+            <AlertTriangle size={28} />
+            <strong>Browser target data is unavailable</strong>
+          </div>
         ) : targets.length === 0 ? (
           <div className="monitor-empty-state">
             <Globe size={28} />
@@ -397,6 +418,17 @@ export default function BrowserMonitoring() {
                 {target.last_page_load_ms == null ? "—" : `${target.last_page_load_ms} ms`}
               </small>
               <small>Last checked {formatBrowserTime(target.last_checked_at)}</small>
+              {target.check_state === "queued" && (
+                <small>Check queued; waiting for a browser worker.</small>
+              )}
+              {target.check_state === "running" && (
+                <small>Browser check is running.</small>
+              )}
+              {target.check_state === "failed" && (
+                <small className="browser-result-error">
+                  {target.check_error || "The last browser job failed."}
+                </small>
+              )}
             </div>
             <div className="monitor-row-actions">
               <button
@@ -417,13 +449,24 @@ export default function BrowserMonitoring() {
               <button
                 type="button"
                 className="monitor-secondary-btn"
-                disabled={!target.enabled || busyTargetId === target.target_id || target.check_running}
+                disabled={
+                  !target.enabled ||
+                  busyTargetId === target.target_id ||
+                  target.check_running ||
+                  ["queued", "running"].includes(target.check_state)
+                }
                 onClick={() => runCheck(target.target_id)}
               >
-                {busyTargetId === target.target_id || target.check_running
+                {busyTargetId === target.target_id ||
+                target.check_running ||
+                ["queued", "running"].includes(target.check_state)
                   ? <LoaderCircle size={15} className="monitor-spinner" />
                   : <Play size={15} />}
-                Run now
+                {target.check_state === "queued"
+                  ? "Queued"
+                  : target.check_state === "running" || target.check_running
+                    ? "Running"
+                    : "Run now"}
               </button>
               <button
                 type="button"
@@ -440,6 +483,23 @@ export default function BrowserMonitoring() {
                 <strong>Recent browser checks</strong>
                 {historyLoading ? (
                   <p role="status">Loading check history...</p>
+                ) : historyError ? (
+                  <div className="monitor-empty-state">
+                    <p className="error-message" role="alert">{historyError}</p>
+                    <button
+                      type="button"
+                      className="monitor-secondary-btn"
+                      onClick={() =>
+                        loadHistory(
+                          target.target_id,
+                          history.length ? historyPage + 1 : 1,
+                          history.length > 0,
+                        )
+                      }
+                    >
+                      Retry history
+                    </button>
+                  </div>
                 ) : history.length === 0 ? (
                   <p>No completed browser checks yet.</p>
                 ) : history.map((check) => (

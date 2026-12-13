@@ -2,6 +2,7 @@ import axios from "axios";
 import { API_BASE_URL } from "../apiConfig.js";
 
 let csrfToken = "";
+const API_TIMEOUT_MS = 10000;
 
 export function setCsrfToken(token) {
   csrfToken = typeof token === "string" ? token : "";
@@ -9,7 +10,7 @@ export function setCsrfToken(token) {
 
 const client = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 10000,
+  timeout: API_TIMEOUT_MS,
   withCredentials: true,
 });
 
@@ -26,6 +27,10 @@ client.interceptors.request.use((config) => {
 client.interceptors.response.use(
   (response) => response,
   (error) => {
+    if (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT") {
+      error.message =
+        "The request timed out after 10 seconds. Check the latest status before retrying.";
+    }
     const url = error.config?.url || "";
     const isOperatorAuthRequest =
       /^\/?operator\/(?:login|session|logout)(?:[/?#]|$)/.test(url);

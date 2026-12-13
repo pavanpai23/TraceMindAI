@@ -10,6 +10,9 @@ export class AgentApiError extends Error {
 
 function requestFailed(error, fallback) {
   const status = error.response?.status ?? null;
+  if (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT") {
+    return new AgentApiError(error.message, status);
+  }
   const detail = error.response?.data?.detail;
   const backendMessage =
     typeof detail === "string"
